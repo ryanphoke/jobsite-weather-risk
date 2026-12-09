@@ -26,7 +26,7 @@ Mean absolute difference over all site-days where both sources have a value:
 Why the two don't match exactly:
 
 - **Day 1 lows.** The API still returns the hours of today that have already passed. NDFD starts at the next forecast hour, so it misses the overnight low and reads warmer.
-- **Outlined sites.** Prairie Ridge and the I-35 corridor take the worst cell over the whole footprint (22 and 9 cells). The API uses only the representative point. That explains the higher gusts at Prairie Ridge.
+- **Outlined sites.** The I-35 corridor and Prairie Ridge take the worst cell over the whole outline (22 and 9 cells). The API uses only the representative point. That explains the higher gusts at Prairie Ridge.
 - **Rain coverage.** NDFD 6-hour rain totals (QPF) only go out 3 days, so days 4–7 show `–`. The API's rainfall for those days is still used for the rain rules. NDFD drives temperature, wind, and gusts for all 7 days.
 - **Timing.** The API and the S3 mirror can be a forecast cycle apart.
 

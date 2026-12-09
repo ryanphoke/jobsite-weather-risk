@@ -2,7 +2,7 @@ from datetime import date
 
 from app.forecast import DaySummary
 from app.models import RiskRule
-from app.risk import DEFAULT_RULES, evaluate_day, worst_level
+from app.risk import DEFAULT_RULES, collapse_hits, evaluate_day, worst_level
 
 
 def rules():
@@ -15,6 +15,23 @@ def test_heavy_rain_triggers_warning_and_watch():
     assert [h.rule_name for h in hits] == ["Heavy rain", "Wet day"]
     assert hits[0].severity == "warning"
     assert hits[0].message == "Rainfall 1.30 in (limit > 1.00 in)"
+
+    collapsed = collapse_hits(hits)
+    assert [(h.rule_name, h.also) for h in collapsed] == [("Heavy rain", ["Wet day"])]
+
+
+def test_collapse_keeps_most_extreme_limit_and_separate_directions():
+    tagged = RiskRule(id=99, enabled=True, name="Too cold to pour", metric="temp_min_f", operator="<",
+                      threshold=40, severity="watch")
+    hot = RiskRule(id=98, enabled=True, name="Warm night", metric="temp_min_f", operator=">",
+                   threshold=10, severity="watch")
+    hits = evaluate_day(DaySummary(date=date(2026, 12, 8), temp_min_f=19), [tagged, *rules(), hot])
+    collapsed = collapse_hits(hits)
+    assert sorted((h.rule_name, h.also) for h in collapsed) == [
+        ("Hard freeze", ["Too cold to pour"]), ("Warm night", []),
+    ]
+    freeze = next(h for h in collapsed if h.rule_name == "Hard freeze")
+    assert freeze.to_dict()["also_matched"] == ["Too cold to pour"]
 
 
 def test_threshold_is_exclusive_at_display_precision():

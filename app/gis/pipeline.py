@@ -142,8 +142,12 @@ def step_mrms(session: Session, http: httpx.Client, settings: Settings, now=None
             )
         session.commit()
         if hours == 72:
-            inches = np.where(acc.array == NODATA, np.nan, acc.array / 25.4)
+            # Convert in place: a CONUS grid is 98 MB, and a server may only have 1-2 GB.
+            inches = acc.array
+            inches[inches == NODATA] = np.nan
+            inches /= np.float32(25.4)
             publish_overlay("observed-rain-72h", inches, acc.grid, acc.start, acc.end, settings)
+        acc = None  # free this window's grid before summing the next one
     return {**ingest, "windows": windows}
 
 

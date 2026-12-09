@@ -10,7 +10,7 @@ from typing import Iterator
 
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -24,8 +24,9 @@ from app.gis import GDAL_VERSION, HAS_GDAL, GISUnavailable, configure_gdal, geo
 from app.gis.overlays import OVERLAYS, list_overlays, overlay_dir, tiles_dir
 from app.gis.pipeline import STEPS, GisScheduler, run_refresh
 from app.models import AppMeta, ForecastCache, RiskRule, Site, SiteRainfall
-from app.nws import NWSClient
-from app.risk import METRICS, build_risk_report, rule_to_dict, seed_default_rules
+from app.nws import NWSClient, SiteForecast
+from app.windows import WindowCriteria, find_windows
+from app.risk import METRICS, build_risk_report, rule_to_dict, seed_default_rules, site_forecasts
 from app.schemas import (
     DigestOut,
     GeocodeOut,
@@ -112,7 +113,8 @@ def create_site(body: SiteCreate, db: Session = Depends(get_db), http: httpx.Cli
         # Outline only: pin the site at a point guaranteed to be on it.
         lat, lon = geo.representative_point(body.footprint)
     site = Site(
-        name=body.name, address=address, latitude=lat, longitude=lon, notes=body.notes, footprint=body.footprint
+        name=body.name, address=address, latitude=lat, longitude=lon, notes=body.notes,
+        footprint=body.footprint, tags=body.tags,
     )
     db.add(site)
     db.commit()
@@ -183,6 +185,46 @@ def site_forecast(site_id: int, days: int = DaysParam, db: Session = Depends(get
     return report["sites"][0]
 
 
+@sites.get("/{site_id}/work-windows")
+def work_windows(
+    site_id: int,
+    hours: int = Query(6, ge=1, le=16, description="Consecutive hours the job needs"),
+    start_hour: int = Query(7, ge=0, le=23, description="Working day starts (local hour)"),
+    end_hour: int = Query(18, ge=1, le=24, description="Working day ends (local hour)"),
+    max_rain_chance_pct: float = Query(30, ge=0, le=100),
+    max_gust_mph: float | None = Query(25, ge=0, description="Omit the limit with a high value, e.g. 200"),
+    max_wind_mph: float | None = Query(None, ge=0),
+    min_temp_f: float | None = Query(None, description="e.g. 40 for a concrete pour"),
+    max_temp_f: float | None = Query(None, description="e.g. 90 for crew heat limits"),
+    days: int = DaysParam,
+    db: Session = Depends(get_db),
+    nws: NWSClient = Depends(get_nws),
+):
+    """Find dry, workable stretches of hours: "Is there a dry 6-hour window on Thursday for the pour?"
+
+    Each day lists every window at least `hours` long inside the working day, longest first,
+    or what blocked it (rain, rain chance, gusts, temperature).
+    """
+    if end_hour - start_hour < hours:
+        raise HTTPException(422, f"A {hours}-hour window doesn't fit between {start_hour}:00 and {end_hour}:00")
+    site = _get_site(db, site_id)
+    forecast = site_forecasts(db, nws, [site]).get(site.id)
+    if not isinstance(forecast, SiteForecast):
+        raise HTTPException(503, f"No forecast available for this site ({forecast or 'outside NWS coverage'})")
+    criteria = WindowCriteria(
+        hours=hours, start_hour=start_hour, end_hour=end_hour, max_rain_chance_pct=max_rain_chance_pct,
+        max_gust_mph=max_gust_mph, max_wind_mph=max_wind_mph, min_temp_f=min_temp_f, max_temp_f=max_temp_f,
+    )
+    return {
+        "site_id": site.id,
+        "name": site.name,
+        "time_zone": forecast.time_zone,
+        "forecast_source": forecast.source,
+        "criteria": criteria.to_dict(),
+        "days": find_windows(forecast.layers, forecast.time_zone, criteria, days),
+    }
+
+
 # -- Rules ----------------------------------------------------------------------
 
 rules = APIRouter(prefix="/api/rules", tags=["rules"])
@@ -205,7 +247,9 @@ def create_rule(body: RuleCreate, db: Session = Depends(get_db)):
 def update_rule(rule_id: int, body: RuleUpdate, db: Session = Depends(get_db)):
     rule = _get_rule(db, rule_id)
     for key, value in body.model_dump(exclude_unset=True).items():
-        if value is not None or key == "description":
+        if key == "tags":
+            rule.tags = value or []  # null or [] -> every site
+        elif value is not None or key == "description":
             setattr(rule, key, value)
     db.commit()
     return rule_to_dict(rule)
@@ -357,6 +401,11 @@ def gis_refresh(request: Request, steps: str = Query(",".join(STEPS), descriptio
     return {"started": chosen, "status": "/api/gis/status"}
 
 
+READ_METHODS = {"GET", "HEAD", "OPTIONS"}
+# POSTs that only look things up; everything else that writes is refused in read-only mode.
+READ_ONLY_ALLOWED = {"/api/geocode"}
+
+
 # -- App factory -------------------------------------------------------------------
 
 def create_app(settings: Settings | None = None, http: httpx.Client | None = None) -> FastAPI:
@@ -394,6 +443,22 @@ def create_app(settings: Settings | None = None, http: httpx.Client | None = Non
         "using National Weather Service forecasts.",
         lifespan=lifespan,
     )
+    @app.middleware("http")
+    async def read_only_guard(request: Request, call_next):
+        # Settings are read per request so tests (and the lifespan) can swap them.
+        current = getattr(request.app.state, "settings", settings)
+        if (
+            current.read_only
+            and request.method not in READ_METHODS
+            and request.url.path.startswith("/api/")
+            and request.url.path not in READ_ONLY_ALLOWED
+        ):
+            return JSONResponse(
+                {"detail": "This is a read-only demo: sites, rules, and digests can't be changed here."},
+                status_code=403,
+            )
+        return await call_next(request)
+
     app.include_router(sites)
     app.include_router(rules)
     app.include_router(api)
@@ -409,7 +474,8 @@ def create_app(settings: Settings | None = None, http: httpx.Client | None = Non
 
     @app.get("/health", tags=["meta"])
     def health():
-        return {"status": "ok", "version": __version__}
+        current = getattr(app.state, "settings", settings)
+        return {"status": "ok", "version": __version__, "read_only": current.read_only}
 
     return app
 

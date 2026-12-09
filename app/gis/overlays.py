@@ -77,13 +77,17 @@ def publish_overlay(
     valid_to: datetime,
     settings: Settings,
 ) -> dict:
-    """`values` in display units (inches, mph); NaN or NODATA where unknown."""
+    """`values` in display units (inches, mph); NaN or NODATA where unknown.
+
+    `values` may be modified in place (NaN -> NODATA) to avoid copying a full grid.
+    """
     import numpy as np
 
     from app.gis.raster import NODATA, render_tiles, write_cog
 
     spec = OVERLAYS[name]
-    data = np.where(np.isfinite(values), values, NODATA).astype(np.float32)
+    data = values.astype(np.float32, copy=False)
+    data[~np.isfinite(data)] = NODATA
     meta = {
         "name": name,
         "title": spec["title"],

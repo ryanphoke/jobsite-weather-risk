@@ -1,12 +1,17 @@
 # Weather Risk Alerts for Job Sites
 
+[![tests](https://github.com/ryanphoke/jobsite-weather-risk/actions/workflows/tests.yml/badge.svg)](https://github.com/ryanphoke/jobsite-weather-risk/actions/workflows/tests.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+![GDAL 3.11](https://img.shields.io/badge/GDAL-3.11-green)
+![PostGIS](https://img.shields.io/badge/PostGIS-16--3.5-336791)
+
 **Know which job sites will get hit by rain, wind, heat, or a hard freeze this week before your crews load the trucks.**
 
 Enter your job sites by street address, or draw the outline of a subdivision or a stretch of highway. Every morning the tool checks the National Weather Service forecast for each one, adds what radar says already fell, checks for active NWS warnings, and looks up whether the site sits in a FEMA flood zone. Then it tells you which sites have a problem day coming, what the problem is, and when.
 
-![Map of 15 job sites, color-coded by weather risk for the week](docs/map-screenshot.png)
+![A 20-second tour: the color-coded map, a day's view, a site's 7-day breakdown, radar rain, wind gusts, flood zones, an outlined road job, and the email digest](docs/demo.gif)
 
-*Live run, December 9, 2026: 15 demo job sites against that day's real NWS forecast. Red sites are in a FEMA flood zone with rain on the way. Orange sites have something to plan around (rain over a quarter inch, or lows cold enough to hurt fresh concrete). Green sites are clear all week.*
+*Live run, December 9, 2026: 15 demo job sites against that day's real NWS forecast, NOAA radar, and FEMA flood maps. Red sites are in a FEMA flood zone with rain on the way. Orange sites have something to plan around (rain over a quarter inch, or lows cold enough to hurt fresh concrete). Green sites are clear all week.*
 
 ---
 
@@ -41,10 +46,20 @@ It starts with sensible defaults, and you can change any of them, add your own, 
 | Strong gusts | gusts over 40 mph | 🟠 Watch | Secure materials, tents, signage |
 | Dangerous heat | heat index over 100°F | 🔴 Warning | Mandatory crew rest, water, and shade |
 | Hard freeze | low under 25°F | 🟠 Watch | Protect fresh concrete and irrigation |
-
 | Saturated ground | more than 1.5 inches of rain *already fell* in the past 3 days | 🟠 Watch | Soft subgrade, standing water, no trenching |
 
 Rules can also check *chance of rain*, *high temperature*, *low temperature*, and *rain in the past 24 hours*. For example, "warn me if any day is above 90°F" before an asphalt job, or "watch for any rain chance of 60% or more" before an outdoor event.
+
+**Rules for the kind of work, not just the weather.** Tag each site with its trade (*concrete*, *paving*, *events*, *crane*) and give a rule the same tag, and it only checks those sites. The demo includes four:
+
+| Rule | Only for sites tagged | Limit |
+|---|---|---|
+| Too cold to pour | concrete | low under 40°F |
+| Too cold to pave | paving | high under 50°F |
+| Tent wind limit | events | gusts over 25 mph |
+| Crane wind limit | crane | sustained wind over 20 mph |
+
+When two rules flag the same thing on the same day (a 19°F low is both a *hard freeze* and *too cold to pour*), you see it once, under the more serious one.
 
 **4. Official warnings, matched to the site, not the county.**
 When NWS issues a Flood Warning, Winter Storm Warning, or Red Flag Warning, it shows on the map and in the digest for the sites inside it. Storm-based warnings are drawn as polygons, and a site is only flagged if it falls inside the polygon, so a tornado warning for one corner of a big county doesn't flag every site in it.
@@ -62,12 +77,19 @@ Each site is checked against FEMA's National Flood Hazard Layer. Sites in the 10
 **7. Sites that aren't a single point.**
 A road job, a pipeline, or a 40-acre subdivision can span several forecast cells. Draw its outline (or send it from your GIS) and the tool checks every cell the site touches and reports the worst one: the coldest low, the highest gust, the most rain. Flood zones are checked against the whole outline too, so you hear about it when "part of this site is in the 100-year floodplain."
 
-![A 30-mile highway resurfacing job drawn as a line, with the 3-day rain forecast](docs/map-corridor.png)
+![A 32-mile highway resurfacing job drawn as a line, with the 3-day rain forecast](docs/map-corridor.png)
 
 **8. Weather maps and files you can take elsewhere.**
 Turn on map layers for *rain in the past 72 hours*, *forecast rain for the next 3 days*, or *peak wind gusts this week*. Download the layer as a GeoTIFF, or download your sites with this week's risk as GeoJSON, a GeoPackage, a Shapefile, or a KML that opens in Google Earth.
 
 ![Peak wind gusts forecast for the next 7 days](docs/map-peak-gusts.png)
+
+**9. The dry hours, not just the dry days.**
+"Thursday: rain likely" doesn't tell a superintendent whether the pour can go at 7 a.m. Each site's popup lists the dry 6-hour windows inside the working day (7 a.m. to 6 p.m.) for every day of the week, or why there aren't any: *rain chance too high*, *gusts too strong*, *too cold*. Through the API you can set the job's own limits, such as an 8-hour window, above 40°F, gusts under 20 mph:
+
+```
+GET /api/sites/11/work-windows?hours=8&min_temp_f=40&max_gust_mph=20
+```
 
 ## Why trust the forecast
 
@@ -123,7 +145,7 @@ curl -X POST localhost:8000/api/sites -H "Content-Type: application/json" \
   -d '{"name": "Eastside Parking Deck", "address": "233 S Wacker Dr, Chicago, IL"}'
 
 curl -X POST localhost:8000/api/sites -H "Content-Type: application/json" \
-  -d '{"name": "North Field Lot", "latitude": 39.7817, "longitude": -104.8806}'
+  -d '{"name": "North Field Lot", "latitude": 39.7817, "longitude": -104.8806, "tags": ["concrete"]}'
 
 curl -X POST localhost:8000/api/sites -H "Content-Type: application/json" \
   -d '{"name": "FM 1431 Widening", "footprint": {"type": "LineString",
@@ -144,14 +166,18 @@ python -m app.digest          # print it
 python -m app.digest --send   # print and deliver
 ```
 
-### Hosting it online (AWS)
+### Hosting it online
 
-Any host that runs a Docker container works. The simplest AWS setup:
+Any Linux server that runs Docker works. A 2 GB server is enough (about $5–12 a month).
 
-1. **One small EC2 instance** (t3.small or t4g.small): install Docker, copy the project, and run `docker compose up -d`. Put it behind a domain with HTTPS, using Caddy or an AWS load balancer. The cost is usually $10–20 a month.
-2. **Managed setup:** push the image to ECR, run it on **App Runner** or **ECS Fargate**, point `DATABASE_URL` at an **RDS PostgreSQL** instance, and send the digest with **SES**. If you run more than one copy of the app, turn off `DIGEST_SEND_TIME` and trigger `python -m app.digest --send` from an **EventBridge** schedule instead, so the digest goes out only once.
+**One server, ready to go:** `docker-compose.prod.yml` adds automatic HTTPS (Caddy and Let's Encrypt), keeps the database and the app off the public internet, and starts in a read-only demo mode so visitors can look but not change anything. [Step-by-step guide →](docs/deploy.md)
 
-Set `PUBLIC_BASE_URL` to your public address so the digest links to the right map.
+```bash
+# on the server, after setting DOMAIN and POSTGRES_PASSWORD in .env
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
+
+**Managed AWS setup:** push the image to ECR, run it on **App Runner** or **ECS Fargate**, point `DATABASE_URL` at **RDS PostgreSQL** (PostGIS is available there as an extension), send the digest with **SES**, and set `PUBLIC_BASE_URL` so digest links point at your address. If you run more than one copy of the app, set `DIGEST_SEND_TIME` empty and `GIS_REFRESH_MINUTES=0`, trigger `python -m app.digest --send` and `python -m app.gis.pipeline` from **EventBridge** schedules so each runs once, and put `DATA_DIR` on shared storage (**EFS**) so every copy serves the same map layers.
 
 ---
 
@@ -163,9 +189,10 @@ Set `PUBLIC_BASE_URL` to your public address so the digest links to the right ma
 |---|---|---|
 | `GET` | `/api/risks?days=7` | Every site's risk level by day, plus `by_day`: the at-risk sites for each date |
 | `GET` | `/api/sites/{id}/forecast` | One site's daily forecast values and rule hits |
+| `GET` | `/api/sites/{id}/work-windows` | Dry, workable stretches of hours per day: `hours`, `start_hour`, `end_hour`, `max_rain_chance_pct`, `max_gust_mph`, `max_wind_mph`, `min_temp_f`, `max_temp_f` |
 | `GET` / `POST` | `/api/sites` | List sites; add one by `address` (geocoded), `latitude`/`longitude`, or a GeoJSON `footprint` |
 | `GET` / `PATCH` / `DELETE` | `/api/sites/{id}` | Read, edit (`active: false` pauses a site), delete |
-| `GET` / `POST` | `/api/rules` | List or add risk rules |
+| `GET` / `POST` | `/api/rules` | List or add risk rules; `tags` limits a rule to sites with a matching tag |
 | `PATCH` / `DELETE` | `/api/rules/{id}` | Change a threshold, enable or disable a rule, delete it |
 | `GET` | `/api/metrics` | Weather values a rule can check |
 | `POST` | `/api/geocode` | Look up an address without saving it |
@@ -234,7 +261,7 @@ NWS /alerts/active + /zones            ──PostGIS ST_Intersects (GiST)──�
 ```
 
 - **MRMS observed rain.** Hourly multi-sensor (radar + gauge) estimates are read straight out of the gzip on S3 with `/vsigzip//vsis3/...`, clipped if `MRMS_BBOX` is set, and kept for 72 hours. Accumulations are a `BuildVRT(separate=True)` stack summed in NumPy, with no-coverage cells (−3) kept as NoData so a radar gap never reads as "dry". Files are stamped with the *end* of the hour, and Pass 2 lands about 2 hours late; both are handled.
-- **NDFD forecast grids.** The same NWS forecast as the API, as GRIB2 on a 2.5 km Lambert conformal grid on a 6,371,200 m sphere. Each band's `GRIB_VALID_TIME` is read and turned into an interval: accumulations end at their valid time, and instantaneous values last until the next band. GDAL reports temperatures in °C. Sites are transformed into the grid's own CRS (not WGS 84, which would shift them by up to ~20 km), and outlined sites are rasterized onto the grid with `ALL_TOUCHED`, so a 30-mile road job reads all 9 cells it crosses. NDFD rain (QPF) only covers 3 days, so days 4–7 continue with the API's rain. [Cross-check against the API →](docs/ndfd-vs-api.md)
+- **NDFD forecast grids.** The same NWS forecast as the API, as GRIB2 on a 2.5 km Lambert conformal grid on a 6,371,200 m sphere. Each band's `GRIB_VALID_TIME` is read and turned into an interval: accumulations end at their valid time, and instantaneous values last until the next band. GDAL reports temperatures in °C. Site lon/lat are placed on the grid's own spherical datum, the way NWS builds the grid, rather than letting PROJ guess a transformation to an unnamed datum. Outlined sites are rasterized onto the grid with `ALL_TOUCHED`, so the 32-mile road job reads all 22 cells it crosses. NDFD rain (QPF) only covers 3 days, so days 4–7 continue with the API's rain. [Cross-check against the API →](docs/ndfd-vs-api.md)
 - **Map layers.** Each grid is written as a Cloud Optimized GeoTIFF (DEFLATE, internal overviews), warped to Web Mercator, colored with `gdaldem color-relief` (with transparency below the first threshold), and cut into XYZ tiles with `gdal2tiles`. Leaflet shows them in their own pane under the markers. Tile sets are swapped in atomically so the map never shows a half-written layer.
 - **FEMA flood zones.** The National Flood Hazard Layer is queried through its ArcGIS REST endpoint and read with OGR's `ESRIJSON` driver. Point sites are tested with a 30 m tolerance; outlined sites are tested with their outline. The highest-risk zone touching the site wins (V/VE > A-zones > shaded X > X), and the clipped polygons are kept for the map. FEMA resets rapid connections, so requests retry with backoff and pause between sites.
 - **NWS alerts.** Alerts with a polygon (storm-based warnings) are matched only by geometry. Alerts without one are matched by the site's forecast zone or county code, which come from `/points`. In Docker the polygons live in a PostGIS `geometry(Geometry, 4326)` column with a GiST index, and matching is one `ST_Intersects` join against each site's outline or point. Without PostGIS, the same test runs in Python. The map draws zone-based alerts using the zone outlines from `/zones`.
@@ -248,7 +275,8 @@ app/
   main.py       FastAPI app and routes
   nws.py        NWS client, point and grid caching, retries, stale fallback
   forecast.py   ISO 8601 interval parsing, unit conversion, daily summaries
-  risk.py       rule evaluation, default rules, the /api/risks report
+  risk.py       rule evaluation, tag-scoped rules, the /api/risks report
+  windows.py    hour-by-hour work windows
   digest.py     digest text, HTML, and Slack formats; delivery; daily scheduler; CLI
   geocode.py    U.S. Census geocoder
   models.py     sites, rules, nws_points cache, nws_forecasts cache
@@ -277,7 +305,9 @@ docker compose --profile test run --rm test   # everything, with GDAL and a real
 pytest                                        # without GDAL: the core suite; GIS tests are skipped
 ```
 
-The core tests cover duration parsing, unit conversion, splitting intervals across midnight, rule thresholds, site and rule CRUD, geocoding, the by-day report, one download per grid cell, the stale-cache fallback when NWS returns 503s, out-of-coverage sites, alert matching (including a regression test that a county-wide river warning does not flag a site outside its polygon), outlines, digest wording, Slack delivery, and scheduler timing.
+The core tests cover duration parsing, unit conversion, splitting intervals across midnight, rule thresholds, site and rule CRUD, geocoding, the by-day report, one download per grid cell, the stale-cache fallback when NWS returns 503s, out-of-coverage sites, alert matching (including a regression test that a county-wide river warning does not flag a site outside its polygon), outlines, tag-scoped rules, work windows (afternoon rain, cold mornings, gusts, hours already past), read-only demo mode, digest wording, Slack delivery, and scheduler timing.
+
+GitHub Actions runs both suites on every push and pull request: the full one in the GDAL image against PostGIS (failing if any GIS test is skipped), and the core one on plain Python 3.11 and 3.13.
 
 The GIS tests build real GRIB2 and GeoTIFF files on the actual NDFD and MRMS grids, then check the band timing, unit handling, sampling at the right cell, worst-cell selection over an outline, accumulations across a radar gap, COG and tile output, FEMA zone ranking against a recorded NFHL response, every export format, and the PostGIS join. None of them need network access.
 
@@ -289,9 +319,9 @@ The GIS tests build real GRIB2 and GeoTIFF files on the actual NDFD and MRMS gri
 
 ### Ideas for next steps
 
-- Rules that apply only to some sites, such as only sites tagged "concrete" or "events"
-- Hour-by-hour work windows: "Is there a dry 6-hour block on Thursday for the pour?"
 - SMS alerts through Twilio for warning-level days
+- Work windows in the morning digest ("Best pour window this week: Thu 7 a.m.–6 p.m.")
+- Logins and per-user site lists, so the public demo can be writable
 
 ---
 

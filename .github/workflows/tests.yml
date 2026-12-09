@@ -1,0 +1,48 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The full suite, as the app ships: GDAL 3.11 image + a real PostGIS database.
+  gis:
+    name: Full suite (GDAL + PostGIS, Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run tests (none may be skipped in the GDAL image)
+        run: |
+          docker compose --profile test run --rm --build test pytest -rs 2>&1 | tee pytest.log
+          if grep -q "SKIPPED" pytest.log; then echo "::error::GIS tests were skipped in the GDAL image"; exit 1; fi
+      - name: Clean up
+        if: always()
+        run: docker compose --profile test down -v
+
+  # The core service must keep working without GDAL (plain `pip install` + SQLite).
+  core:
+    name: Core suite (no GDAL, Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -ra

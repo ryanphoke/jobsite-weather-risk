@@ -1,0 +1,46 @@
+# Production / public-demo overrides. Use together with docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# Adds HTTPS (Caddy), stops publishing the app's port directly, takes the
+# database password from .env, and turns on read-only demo mode by default.
+# Needs Docker Compose 2.24 or newer (for `!reset`). See docs/deploy.md.
+services:
+  db:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    restart: unless-stopped
+
+  api:
+    environment:
+      DATABASE_URL: postgresql+psycopg://risk:${POSTGRES_PASSWORD}@db:5432/risk
+      READ_ONLY: ${READ_ONLY:-true}
+      PUBLIC_BASE_URL: https://${DOMAIN}
+    # Only Caddy talks to the app.
+    ports: !reset []
+    # Trust X-Forwarded-* from Caddy so generated links use https.
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000",
+              "--proxy-headers", "--forwarded-allow-ips", "*"]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env, e.g. weather-demo.example.com}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -169,6 +169,12 @@ form button:disabled { opacity: .6; cursor: wait; }
 .pill.watch { background: #fff3dd; color: #a35f00; }
 .pill.flood { background: #e3f0fd; color: #1565c0; }
 .pill.outline { background: #eef1f4; color: var(--muted); }
+.pill.tag { background: #eef6ee; color: #2e6b3a; }
+.popup .tags { margin: 2px 0 4px; }
+.popup .windows { margin-top: 8px; font-size: .78rem; }
+.popup .windows .crit { color: var(--muted); font-size: .72rem; }
+.popup .windows ul { margin: 3px 0 0; padding-left: 16px; }
+.popup .windows li.none { color: var(--muted); }
 
 .data-status { list-style: none; padding: 0; margin: 8px 0; font-size: .82rem; }
 .data-status li { padding: 3px 0; }

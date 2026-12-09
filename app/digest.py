@@ -63,6 +63,23 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
+def site_context(site: dict) -> str:
+    """One short line of facts that change how to read the site's days, or "" if none."""
+    facts = []
+    flood = site.get("flood") or {}
+    if flood.get("sfha"):
+        if site.get("footprint"):
+            facts.append(f"Part of the site is in FEMA flood zone {flood['zone']}")
+        else:
+            facts.append(f"In FEMA flood zone {flood['zone']} (100-year floodplain)")
+    rain = ((site.get("observed_rain") or {}).get("72h") or {}).get("max_in")
+    if rain is not None and rain >= 0.25:
+        facts.append(f'{rain:.2f}" of rain already fell in the past 72 h')
+    for alert in site.get("alerts") or []:
+        facts.append(f"NWS {alert['event']} in effect")
+    return " · ".join(facts)
+
+
 def build_digest(report: dict, company_name: str = "", map_url: str | None = None) -> Digest:
     summary = report["summary"]
     total, at_risk = summary["sites_total"], summary["sites_at_risk"]
@@ -94,6 +111,8 @@ def build_digest(report: dict, company_name: str = "", map_url: str | None = Non
     for site, days in sections:
         where = f" ({site['address']})" if site.get("address") else ""
         lines.append(f"{ICONS[site['level']]} {site['name']}{where}")
+        if context := site_context(site):
+            lines.append(f"    {context}")
         for label, level, messages in days:
             lines.append(f"    {label} [{level.upper()}]: {'; '.join(messages)}")
         lines.append("")
@@ -111,6 +130,8 @@ def build_digest(report: dict, company_name: str = "", map_url: str | None = Non
     slack = [f"*{headline}* ({span}, {_plural(total, 'site')} checked)"]
     for site, days in sections:
         slack.append(f"\n{ICONS[site['level']]} *{site['name']}*")
+        if context := site_context(site):
+            slack.append(f"_{context}_")
         for label, level, messages in days:
             slack.append(f"• _{label}_: {'; '.join(messages)}")
     if clear:
@@ -134,6 +155,8 @@ def build_digest(report: dict, company_name: str = "", map_url: str | None = Non
             f'<div style="border-left:4px solid {color};padding:6px 12px;margin:0 0 12px">'
             f'<strong>{e(site["name"])}</strong>'
             + (f'<br><span style="color:#52606d">{e(site["address"])}</span>' if site.get("address") else "")
+            + (f'<br><span style="color:#1d4f91;font-size:13px">{e(site_context(site))}</span>'
+               if site_context(site) else "")
             + '<ul style="margin:6px 0 0;padding-left:18px">'
         )
         for label, level, messages in days:
@@ -147,7 +170,7 @@ def build_digest(report: dict, company_name: str = "", map_url: str | None = Non
         parts.append(f"<p>⚪ No forecast available for: {e(', '.join(s['name'] for s in unavailable))}</p>")
     if map_url:
         parts.append(f'<p><a href="{e(map_url)}">Open the risk map</a></p>')
-    parts.append('<p style="color:#9aa5b1;font-size:12px">Forecast data: National Weather Service</p></div>')
+    parts.append('<p style="color:#9aa5b1;font-size:12px">Forecast and alerts: National Weather Service · Observed rain: NOAA MRMS · Flood zones: FEMA</p></div>')
 
     return Digest(
         subject=subject,

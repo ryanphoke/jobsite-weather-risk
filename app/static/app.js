@@ -71,6 +71,7 @@ function fmt(v, unit, digits = 0) {
 function popupHtml(site) {
   let html = `<div class="popup"><h3>${esc(site.name)}</h3>`;
   if (site.address) html += `<div class="where">${esc(site.address)}</div>`;
+  if (site.tags?.length) html += `<div class="tags">${site.tags.map((t) => `<span class="pill tag">${esc(t)}</span>`).join(" ")}</div>`;
   if (site.notes) html += `<div class="notes">${esc(site.notes)}</div>`;
   if (site.error) return html + `<p>No forecast available: ${esc(site.error)}</p></div>`;
   if (site.stale) html += `<p class="stale">NWS is not responding; showing the last forecast we have.</p>`;
@@ -103,9 +104,52 @@ function popupHtml(site) {
       <td>${issues}</td></tr>`;
   }
   html += "</table>";
+  html += windowsHtml(site.id);
   if (site.forecast_source) html += `<div class="source">Forecast: ${esc(SOURCE_LABEL[site.forecast_source] || site.forecast_source)}</div>`;
   return html + "</div>";
 }
+
+// Dry work windows: fetched when a popup opens, cached for 10 minutes.
+const WINDOW_HOURS = 6;
+const windowCache = new Map(); // site id -> {at, data} or {at, error}
+
+function hourLabel(iso) {
+  // Site-local wall time straight from the ISO string, whatever the browser's time zone.
+  const h = Number(iso.slice(11, 13));
+  return h === 0 ? "12a" : h < 12 ? `${h}a` : h === 12 ? "12p" : `${h - 12}p`;
+}
+
+function windowsHtml(siteId) {
+  const cached = windowCache.get(siteId);
+  const head = `<b>Dry ${WINDOW_HOURS}-hour work windows</b>`;
+  if (!cached) return `<div class="windows" data-site="${siteId}">${head}: checking…</div>`;
+  if (cached.error) return `<div class="windows">${head}: not available (${esc(cached.error)})</div>`;
+  const c = cached.data.criteria;
+  const rows = cached.data.days.map((d) => {
+    const label = esc(dayLabel(d.date));
+    if (!d.windows.length) return `<li class="none"><b>${label}</b> none: ${esc(d.blocked_by.join(", "))}</li>`;
+    const spans = d.windows.map((w) => `${hourLabel(w.start)}–${hourLabel(w.end)}`).join(", ");
+    return `<li><b>${label}</b> ${spans}</li>`;
+  });
+  return `<div class="windows">${head} <span class="crit">(${c.start_hour}:00–${c.end_hour}:00, rain chance ≤ ${c.max_rain_chance_pct}%, gusts ≤ ${c.max_gust_mph} mph)</span>
+    <ul>${rows.join("")}</ul></div>`;
+}
+
+map.on("popupopen", async (e) => {
+  const slot = e.popup.getElement()?.querySelector(".windows[data-site]");
+  if (!slot) return;
+  const id = Number(slot.dataset.site);
+  const cached = windowCache.get(id);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return;
+  try {
+    const response = await fetch(`/api/sites/${id}/work-windows?hours=${WINDOW_HOURS}`);
+    const body = await response.json();
+    windowCache.set(id, response.ok ? { at: Date.now(), data: body } : { at: Date.now(), error: body.detail || `HTTP ${response.status}` });
+  } catch (err) {
+    windowCache.set(id, { at: Date.now(), error: err.message });
+  }
+  if (e.popup.isOpen()) e.popup.update(); // re-renders popupHtml, now with the cached windows
+});
 
 function alertStyle(feature) {
   const color = LEVEL_COLOR[feature.properties.level] || LEVEL_COLOR.watch;
@@ -220,6 +264,7 @@ function renderList() {
       const badges = [
         site.flood?.sfha ? `<span class="pill flood" title="FEMA 100-year floodplain">Flood zone ${esc(site.flood.zone)}</span>` : "",
         site.footprint ? `<span class="pill outline">${site.footprint.type.includes("Line") ? "Linear site" : "Outlined site"}</span>` : "",
+        ...(site.tags || []).map((t) => `<span class="pill tag">${esc(t)}</span>`),
       ].join("");
       return `<li class="${level}" data-site="${site.id}">
         <div class="name">${esc(site.name)} ${badges}</div>
@@ -232,6 +277,7 @@ function renderList() {
 function renderRules() {
   $("rules").innerHTML = state.report.rules
     .map((r) => `<li><span class="dot ${r.severity}"></span> <b>${esc(r.name)}</b>: ${esc(r.metric_label)} ${esc(r.operator)} ${r.threshold}${esc(r.unit === "°F" || r.unit === "%" ? r.unit : " " + r.unit)}
+      ${r.tags?.length ? `<div class="desc">Only sites tagged ${r.tags.map((t) => `<span class="pill tag">${esc(t)}</span>`).join(" ")}</div>` : ""}
       ${r.description ? `<div class="desc">${esc(r.description)}</div>` : ""}</li>`)
     .join("") + `<li><span class="dot warning"></span> <b>NWS alerts</b>: any active watch, warning, or advisory covering a site
       <div class="desc">Severe/Extreme alerts count as warnings, others as watches.</div></li>`;
@@ -354,8 +400,15 @@ async function load() {
     render();
     if (siteToOpen && state.markers.has(siteToOpen)) {
       const marker = state.markers.get(siteToOpen);
-      map.setView(marker.getLatLng(), Number(params.get("zoom")) || 13);
-      if (params.get("popup") !== "0") marker.openPopup();
+      const zoom = Number(params.get("zoom")) || 13;
+      if (params.get("popup") !== "0") {
+        // Put the site in the lower part of the map so its (tall) popup fits above it.
+        const below = map.project(marker.getLatLng(), zoom).subtract([0, map.getSize().y * 0.3]);
+        map.setView(map.unproject(below, zoom), zoom, { animate: false });
+        marker.openPopup();
+      } else {
+        map.setView(marker.getLatLng(), zoom);
+      }
     }
     siteToOpen = null;
   } catch (err) {
@@ -419,5 +472,18 @@ $("add-site").addEventListener("submit", async (e) => {
   }
 });
 
+async function applyReadOnly() {
+  const response = await fetch("/health");
+  if (!response.ok) return;
+  if (!(await response.json()).read_only) return;
+  const form = $("add-site");
+  form.replaceWith(Object.assign(document.createElement("p"), {
+    className: "hint",
+    textContent: "This is a read-only demo, so new sites can't be added here. Run your own copy to add sites, change rules, and send digests.",
+  }));
+  $("rules-hint").textContent = "Rules are fixed in this demo.";
+}
+
 showLegend(null);
+applyReadOnly();
 load().then(() => Promise.allSettled([loadAlerts(), loadFloodZones().then(syncFloodLayer), loadOverlays(), loadStatus()]));

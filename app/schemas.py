@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Literal
 
@@ -29,6 +30,28 @@ def _check_footprint(value: dict | None) -> dict | None:
         raise ValueError(str(exc)) from exc
 
 
+TAG_RE = re.compile(r"^[a-z0-9][a-z0-9 _-]{0,39}$")
+
+
+def _check_tags(value: list[str] | None) -> list[str] | None:
+    """Lowercase, trim, de-duplicate; letters, digits, spaces, - and _ only."""
+    if value is None:
+        return None
+    tags = []
+    for raw in value:
+        tag = " ".join(str(raw).split()).lower()
+        if not TAG_RE.match(tag):
+            raise ValueError(f"Tag {raw!r} must be 1-40 letters, digits, spaces, '-' or '_'")
+        if tag not in tags:
+            tags.append(tag)
+    if len(tags) > 20:
+        raise ValueError("At most 20 tags")
+    return tags
+
+
+SITE_TAGS_HELP = 'Labels such as "concrete" or "events". Rules with tags only check sites that share one.'
+RULE_TAGS_HELP = "Only check sites with at least one of these tags. Empty or omitted: every site."
+
 Operator = Literal[">", ">=", "<", "<="]
 Severity = Literal["watch", "warning"]
 
@@ -40,11 +63,17 @@ class SiteCreate(BaseModel):
     longitude: float | None = Field(default=None, ge=-180, le=180)
     notes: str | None = None
     footprint: dict | None = Field(default=None, description=FOOTPRINT_HELP)
+    tags: list[str] = Field(default_factory=list, description=SITE_TAGS_HELP)
 
     @field_validator("footprint")
     @classmethod
     def valid_footprint(cls, value: dict | None) -> dict | None:
         return _check_footprint(value)
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, value: list[str] | None) -> list[str] | None:
+        return _check_tags(value)
 
     @model_validator(mode="after")
     def need_location(self) -> "SiteCreate":
@@ -63,11 +92,17 @@ class SiteUpdate(BaseModel):
     notes: str | None = None
     active: bool | None = None
     footprint: dict | None = Field(default=None, description=FOOTPRINT_HELP + " Send null to remove it.")
+    tags: list[str] | None = Field(default=None, description=SITE_TAGS_HELP + " Replaces the current tags.")
 
     @field_validator("footprint")
     @classmethod
     def valid_footprint(cls, value: dict | None) -> dict | None:
         return _check_footprint(value)
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, value: list[str] | None) -> list[str] | None:
+        return _check_tags(value)
 
     @model_validator(mode="after")
     def coords_together(self) -> "SiteUpdate":
@@ -90,6 +125,12 @@ class SiteOut(BaseModel):
     footprint: dict | None = None
     flood_zone: str | None = None
     flood_sfha: bool | None = None
+    tags: list[str] = []
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def none_is_empty(cls, value):
+        return value or []
 
 
 class RuleCreate(BaseModel):
@@ -100,6 +141,12 @@ class RuleCreate(BaseModel):
     severity: Severity = "warning"
     description: str | None = None
     enabled: bool = True
+    tags: list[str] = Field(default_factory=list, description=RULE_TAGS_HELP)
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, value: list[str] | None) -> list[str] | None:
+        return _check_tags(value)
 
 
 class RuleUpdate(BaseModel):
@@ -110,6 +157,12 @@ class RuleUpdate(BaseModel):
     severity: Severity | None = None
     description: str | None = None
     enabled: bool | None = None
+    tags: list[str] | None = Field(default=None, description=RULE_TAGS_HELP + " Send [] to apply to every site.")
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, value: list[str] | None) -> list[str] | None:
+        return _check_tags(value)
 
 
 class GeocodeRequest(BaseModel):

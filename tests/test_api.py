@@ -63,7 +63,8 @@ def test_risk_report_by_day(client):
     day1, day2, day3 = report["by_day"][:3]
     assert day1["date"] == "2026-12-07"
     assert day1["sites"][0]["name"] == "Lakeshore Office Tower"
-    assert [h["rule"] for h in day1["sites"][0]["hits"]] == ["Heavy rain", "Wet day"]
+    assert [h["rule"] for h in day1["sites"][0]["hits"]] == ["Heavy rain"]
+    assert day1["sites"][0]["hits"][0]["also_matched"] == ["Wet day"]
     assert [h["rule"] for h in day2["sites"][0]["hits"]] == ["High winds", "Strong gusts"]
     assert [h["rule"] for h in day3["sites"][0]["hits"]] == ["Hard freeze"]
     assert report["by_day"][3]["sites"] == []
@@ -139,3 +140,28 @@ def test_days_parameter_limits(client):
     add(client, CHICAGO)
     assert len(client.get("/api/risks", params={"days": 3}).json()["dates"]) == 3
     assert client.get("/api/risks", params={"days": 10}).status_code == 422
+
+
+def test_read_only_mode_blocks_writes_but_not_reads(client, settings):
+    from dataclasses import replace
+
+    client.post("/api/sites", json={"name": "Lakeshore Office Tower", "latitude": 41.88, "longitude": -87.62})
+    client.app.state.settings = replace(settings, read_only=True)
+
+    assert client.get("/health").json()["read_only"] is True
+    assert client.get("/api/risks").status_code == 200
+    assert client.get("/api/sites").status_code == 200
+    assert client.get("/api/digest").status_code == 200
+    assert client.post("/api/geocode", json={"address": "233 S Wacker Dr, Chicago IL"}).status_code == 200
+
+    blocked = [
+        client.post("/api/sites", json={"name": "X", "latitude": 41.0, "longitude": -87.0}),
+        client.patch("/api/sites/1", json={"name": "Renamed"}),
+        client.delete("/api/sites/1"),
+        client.post("/api/rules", json={"name": "Hot", "metric": "temp_max_f", "operator": ">", "threshold": 90}),
+        client.post("/api/digest/send"),
+        client.post("/api/gis/refresh"),
+    ]
+    assert [r.status_code for r in blocked] == [403] * len(blocked)
+    assert "read-only demo" in blocked[0].json()["detail"]
+    assert client.get("/api/sites/1").json()["name"] == "Lakeshore Office Tower"

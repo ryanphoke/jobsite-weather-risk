@@ -69,6 +69,9 @@ class Settings:
         ]
     )
     flood_lookup: bool = True
+
+    # Public demo: the map and every GET work, but nothing can be added, changed, deleted, or sent.
+    read_only: bool = False
     fema_nfhl_url: str = "https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer/28/query"
 
     @classmethod
@@ -105,6 +108,7 @@ class Settings:
             alerts_ttl_minutes=int(env.get("ALERTS_TTL_MINUTES", cls.alerts_ttl_minutes)),
             **({"alert_events_ignored": _list(env["ALERT_EVENTS_IGNORED"])} if "ALERT_EVENTS_IGNORED" in env else {}),
             flood_lookup=_bool(env.get("FLOOD_LOOKUP"), True),
+            read_only=_bool(env.get("READ_ONLY"), False),
         )
 
 

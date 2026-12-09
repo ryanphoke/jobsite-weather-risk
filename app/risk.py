@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import operator as op
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
@@ -140,6 +140,9 @@ class RuleHit:
     threshold: float
     severity: str
     note: str | None = None
+    # Other rules on the same value and direction that this hit made redundant
+    # ("Wet day" under "Heavy rain", "Too cold to pour" under "Hard freeze").
+    also: list[str] = field(default_factory=list)
 
     @property
     def message(self) -> str:
@@ -148,7 +151,7 @@ class RuleHit:
             f"{label} {format_value(self.metric, self.value)} "
             f"(limit {self.operator} {format_value(self.metric, self.threshold)})"
         )
-        return f"{text}; {self.note}" if self.note else text
+        return f"{text}, {self.note}" if self.note else text
 
     def to_dict(self) -> dict:
         _, _, decimals = METRICS[self.metric]
@@ -160,6 +163,7 @@ class RuleHit:
             "operator": self.operator,
             "threshold": self.threshold,
             "severity": self.severity,
+            "also_matched": self.also,
             "message": self.message,
         }
 
@@ -182,6 +186,31 @@ def evaluate_day(day: DaySummary, rules: Iterable[RiskRule]) -> list[RuleHit]:
     return hits
 
 
+def collapse_hits(hits: list[RuleHit]) -> list[RuleHit]:
+    """One hit per value and direction: the most severe, then the most extreme limit.
+
+    1.5 in of rain trips both "Heavy rain" (> 1 in) and "Wet day" (> 0.25 in); a 19°F low
+    trips "Hard freeze" (< 25°F) and "Too cold to pour" (< 40°F). Saying it twice is noise,
+    so the stronger hit stays and names the others in `also`.
+    """
+    def strength(hit: RuleHit) -> tuple:
+        extreme = hit.threshold if hit.operator in (">", ">=") else -hit.threshold
+        return LEVEL_RANK.get(hit.severity, 0), extreme
+
+    kept: dict[tuple, RuleHit] = {}
+    for hit in hits:
+        key = (hit.metric, hit.operator in (">", ">="))
+        current = kept.get(key)
+        if current is None:
+            kept[key] = hit
+        elif strength(hit) > strength(current):
+            hit.also = [current.rule_name, *current.also, *hit.also]
+            kept[key] = hit
+        else:
+            current.also.append(hit.rule_name)
+    return sorted(kept.values(), key=lambda h: -LEVEL_RANK.get(h.severity, 0))
+
+
 def worst_level(levels: Iterable[str]) -> str:
     return max(levels, key=lambda lvl: LEVEL_RANK.get(lvl, 0), default="none")
 
@@ -198,7 +227,13 @@ def rule_to_dict(rule: RiskRule) -> dict:
         "severity": rule.severity,
         "description": rule.description,
         "enabled": rule.enabled,
+        "tags": rule.tags or [],
     }
+
+
+def rule_applies(rule: RiskRule, site: Site) -> bool:
+    """Untagged rules check every site; tagged rules only sites sharing a tag."""
+    return not rule.tags or bool(set(rule.tags) & set(site.tags or []))
 
 
 def site_to_dict(site: Site) -> dict:
@@ -218,6 +253,7 @@ def site_to_dict(site: Site) -> dict:
         "longitude": site.longitude,
         "notes": site.notes,
         "footprint": site.footprint,
+        "tags": site.tags or [],
         "flood": flood,
     }
 
@@ -309,6 +345,24 @@ def extend_rain(ndfd: SiteForecast, api: SiteForecast) -> SiteForecast:
     return replace(ndfd, layers={**ndfd.layers, RAIN_LAYER: layer}, source="ndfd+api")
 
 
+def site_forecasts(session: Session, nws: NWSClient, sites: list[Site]) -> dict[int, SiteForecast | Exception | None]:
+    """Each site's hourly forecast layers: NDFD when configured and fresh, otherwise the API."""
+    forecasts: dict[int, SiteForecast | Exception | None] = {}
+    if sites and nws.settings.forecast_source == "ndfd":
+        forecasts.update(_ndfd_forecasts(session, nws, sites))
+    from_ndfd = set(forecasts)
+    # Sites without a fresh NDFD sample use the API outright; NDFD sites still need the
+    # API's rain for days 4-7 (cached per grid cell, so this is usually free).
+    api = nws.forecasts_for_sites(sites) if sites else {}
+    for site in sites:
+        fc = api.get(site.id)
+        if site.id not in from_ndfd:
+            forecasts[site.id] = fc
+        elif isinstance(fc, SiteForecast):
+            forecasts[site.id] = extend_rain(forecasts[site.id], fc)
+    return forecasts
+
+
 def build_risk_report(
     session: Session,
     nws: NWSClient,
@@ -325,19 +379,7 @@ def build_risk_report(
         sites = list(session.scalars(select(Site).where(Site.active).order_by(Site.name)))
     rules = list(session.scalars(select(RiskRule).where(RiskRule.enabled).order_by(RiskRule.id)))
 
-    forecasts: dict[int, SiteForecast | Exception] = {}
-    if sites and settings.forecast_source == "ndfd":
-        forecasts.update(_ndfd_forecasts(session, nws, sites))
-    from_ndfd = set(forecasts)
-    # Sites without a fresh NDFD sample use the API outright; NDFD sites still need the
-    # API's rain for days 4-7 (cached per grid cell, so this is usually free).
-    api = nws.forecasts_for_sites(sites) if sites else {}
-    for site in sites:
-        fc = api.get(site.id)
-        if site.id not in from_ndfd:
-            forecasts[site.id] = fc
-        elif isinstance(fc, SiteForecast):
-            forecasts[site.id] = extend_rain(forecasts[site.id], fc)
+    forecasts = site_forecasts(session, nws, sites)
 
     site_alerts: dict[int, list] = {}
     if sites and settings.alerts_enabled:
@@ -376,19 +418,20 @@ def build_risk_report(
         entry["stale"] = forecast.stale
         entry["forecast_source"] = forecast.source
         entry["forecast_fetched_at"] = forecast.fetched_at.isoformat() + "Z"
+        site_rules = [r for r in rules if rule_applies(r, site)]
         flood_note = None
         if site.flood_sfha and site.flood_zone:
-            where = "part of the site is" if site.footprint else "site is"
-            flood_note = f"{where} in FEMA flood zone {site.flood_zone}"
+            flood_note = f"raised to a warning: flood zone {site.flood_zone}"
         for index, day in enumerate(summarize(forecast.layers, forecast.time_zone, days, now)):
             if index == 0 and entry["observed_rain"]:
                 day.observed_rain_24h_in = (entry["observed_rain"].get("24h") or {}).get("max_in")
                 day.observed_rain_72h_in = (entry["observed_rain"].get("72h") or {}).get("max_in")
-            hits = evaluate_day(day, rules)
+            hits = evaluate_day(day, site_rules)
             if flood_note:
                 for hit in hits:
                     if hit.metric in PRECIP_METRICS and hit.severity == "watch":
                         hit.severity, hit.note = "warning", flood_note
+            hits = collapse_hits(hits)
             hit_dicts = [h.to_dict() for h in hits] + alert_hits_for_day(
                 site_alerts.get(site.id, []), day.date, forecast.time_zone
             )

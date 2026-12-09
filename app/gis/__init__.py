@@ -8,6 +8,8 @@ alert matching falls back to plain-Python point-in-polygon tests.
 
 from __future__ import annotations
 
+import os
+
 from app.config import Settings
 
 try:  # pragma: no cover - depends on the environment
@@ -52,6 +54,14 @@ def configure_gdal(settings: Settings) -> None:
         "GDAL_HTTP_MAX_RETRY": "3",
         "GDAL_HTTP_RETRY_DELAY": "2",
         "GDAL_NUM_THREADS": "ALL_CPUS",
+        # The GRIB driver keeps up to 100 MB of decoded bands per open file, and an NDFD
+        # refresh holds 11 files open. Each band is read once, so a small cache is enough.
+        "GRIB_CACHEMAX": os.environ.get("GRIB_CACHEMAX", "16"),
     }
     for key, value in options.items():
         gdal.SetConfigOption(key, value)
+    # GDAL's block cache defaults to 5% of the *host's* RAM. Decoded GRIB bands fill it
+    # quickly (an NDFD refresh reached 1.5 GB), so cap it to fit a small server.
+    # Set GDAL_CACHEMAX (MB) in the environment to override.
+    if "GDAL_CACHEMAX" not in os.environ:
+        gdal.SetCacheMax(64 * 1024 * 1024)

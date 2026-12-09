@@ -1,0 +1,28 @@
+# HTTPS reverse proxy for the public demo. Caddy gets and renews the
+# Let's Encrypt certificate for $DOMAIN automatically.
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "SAMEORIGIN"
+		-Server
+	}
+
+	# Weather tiles change at most hourly; let browsers and CDNs keep them briefly.
+	@tiles path /tiles/*
+	header @tiles Cache-Control "public, max-age=600"
+
+	# App code: always revalidate (cheap, via ETag) so an update reaches browsers at once.
+	@static path /static/* /
+	header @static Cache-Control "no-cache"
+
+	reverse_proxy api:8000
+
+	log {
+		output stdout
+		format console
+	}
+}

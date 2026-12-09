@@ -61,3 +61,26 @@ def test_seconds_until():
     assert seconds_until("06:30", "America/Chicago", datetime(2026, 12, 8, 6, 0, tzinfo=tz)) == 30 * 60
     # Already past today's time: schedule for tomorrow.
     assert seconds_until("06:30", "America/Chicago", datetime(2026, 12, 8, 7, 0, tzinfo=tz)) == 23.5 * 3600
+
+
+def test_site_context_line_lists_flood_zone_rain_and_alerts():
+    site = {
+        "name": "Buffalo Bayou Trail", "address": "Houston, TX", "level": "warning",
+        "flood": {"zone": "AE", "sfha": True}, "footprint": None,
+        "observed_rain": {"72h": {"max_in": 1.84}},
+        "alerts": [{"event": "Flood Warning"}],
+        "days": [{"date": "2026-12-07", "level": "warning", "hits": [{"message": "Rainfall 0.61 in"}]}],
+    }
+    report = {
+        "dates": ["2026-12-07"],
+        "summary": {"sites_total": 1, "sites_at_risk": 1, "warning": 1, "watch": 0, "clear": 0, "unavailable": 0},
+        "sites": [site],
+    }
+    digest = build_digest(report)
+    expected = 'In FEMA flood zone AE (100-year floodplain) · 1.84" of rain already fell in the past 72 h · NWS Flood Warning in effect'
+    assert f"    {expected}\n" in digest.text
+    assert f"_{expected}_" in digest.slack_text
+    assert "100-year floodplain" in digest.html
+
+    site.update(flood={"zone": "X", "sfha": False}, observed_rain=None, alerts=[])
+    assert "flood zone" not in build_digest(report).text

@@ -81,11 +81,14 @@ def test_flood_zone_escalates_rain_watch_to_warning(client, settings, nfhl_fixtu
     assert r.status_code == 200, r.text
     assert r.json()["zone"] == "AE"
 
+    # Day 1 has 1.5 in: turn "Heavy rain" off so the "Wet day" watch is what escalates.
+    heavy = next(r for r in client.get("/api/rules").json() if r["name"] == "Heavy rain")
+    client.patch(f"/api/rules/{heavy['id']}", json={"enabled": False})
     site = client.get("/api/risks").json()["sites"][0]
     assert site["flood"]["zone"] == "AE" and site["flood"]["sfha"] is True
     wet_day = next(h for h in site["days"][0]["hits"] if h["rule"] == "Wet day")
     assert wet_day["severity"] == "warning"
-    assert wet_day["message"].endswith("; site is in FEMA flood zone AE")
+    assert wet_day["message"].endswith(", raised to a warning: flood zone AE")
 
 
 def test_flood_step_in_pipeline(client, settings, nfhl_fixture, monkeypatch):

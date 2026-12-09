@@ -165,13 +165,19 @@ class MRMSArchive:
         stack = gdal.BuildVRT(vrt_path, paths, separate=True)
         try:
             grid = Grid.of(stack)
-            total = np.zeros((grid.height, grid.width), dtype=np.float32)
-            covered = np.zeros((grid.height, grid.width), dtype=bool)
+            # A CONUS hour is 7000x3500 cells (98 MB as float32): reuse one read buffer and
+            # add in place, so memory stays flat however many hours are summed.
+            shape = (grid.height, grid.width)
+            total = np.zeros(shape, dtype=np.float32)
+            covered = np.zeros(shape, dtype=bool)
+            values = np.empty(shape, dtype=np.float32)
+            ok = np.empty(shape, dtype=bool)
             for i in range(1, stack.RasterCount + 1):
-                values = stack.GetRasterBand(i).ReadAsArray()
-                ok = values >= 0  # -3 (no coverage) and any other negative flag
-                total += np.where(ok, values, np.float32(0))
+                stack.GetRasterBand(i).ReadAsArray(buf_obj=values)
+                np.greater_equal(values, 0, out=ok)  # -3 (no coverage) and any other negative flag
+                np.add(total, values, out=total, where=ok)
                 covered |= ok
+            del values, ok
         finally:
             stack = None
             gdal.Unlink(vrt_path)

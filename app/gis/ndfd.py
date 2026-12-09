@@ -183,6 +183,7 @@ class NDFDArchive:
         for path in self.files.values():
             if not Grid.of(open_ds(str(path))).same_as(grid):
                 raise NDFDError(f"{path} is on a different grid")
+        datasets.clear()
 
         # Group sites that cover exactly the same cells, and sample each group once.
         groups: dict[tuple, list[int]] = {}
@@ -232,6 +233,10 @@ class NDFDArchive:
                         result.qpf_total_mm = np.nansum([result.qpf_total_mm, values], axis=0)
                         result.qpf_total_mm[both_nan] = np.nan
                     result.qpf_window = (min(result.qpf_window[0], ref.start), end) if result.qpf_window else (ref.start, end)
+
+            # Each element's files are read once: close them so GDAL frees their decoded bands
+            # (keeping all 11 open held ~650 MB on a refresh).
+            datasets.clear()
 
             for key in groups:
                 if highs[key]:

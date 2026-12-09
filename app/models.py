@@ -30,6 +30,9 @@ class Site(Base):
     # linear jobs: subdivisions, pipelines, road corridors.
     footprint: Mapped[dict | None] = mapped_column(GeoJSON, nullable=True)
 
+    # Free-form labels ("concrete", "events") that tag-scoped rules match against.
+    tags: Mapped[list | None] = mapped_column(GeoJSON, nullable=True)
+
     # FEMA National Flood Hazard Layer lookup (see app/gis/flood.py)
     flood_zone: Mapped[str | None] = mapped_column(String(20), nullable=True)
     flood_zone_subtype: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -49,6 +52,8 @@ class RiskRule(Base):
     severity: Mapped[str] = mapped_column(String(10))  # "watch" or "warning"
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Only check sites carrying at least one of these tags; empty or null = every site.
+    tags: Mapped[list | None] = mapped_column(GeoJSON, nullable=True)
 
 
 class GridPoint(Base):

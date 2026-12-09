@@ -139,7 +139,7 @@ def test_pipeline_step_feeds_the_report(client, fake, ndfd_settings, monkeypatch
     assert site["forecast_source"] == "ndfd+api"
     assert fake.calls["gridpoints"] == 1
     day1, day2 = site["days"][:2]
-    assert [h["rule"] for h in day1["hits"]][:2] == ["Heavy rain", "Wet day"]
+    assert day1["hits"][0]["rule"] == "Heavy rain" and day1["hits"][0]["also_matched"] == ["Wet day"]
     assert "Strong gusts" in [h["rule"] for h in day2["hits"]]
 
     overlays = {o["name"]: o for o in client.get("/api/overlays").json()}
