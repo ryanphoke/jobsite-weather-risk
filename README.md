@@ -33,7 +33,7 @@ Red means a day that will likely stop or delay work. Orange means plan around it
 **2. A morning digest in Slack or email.**
 One message: "3 sites at risk this week," followed by which sites, which days, and why. Nothing to log into. [See a full sample digest →](docs/sample-digest.md)
 
-<img src="docs/sample-digest-email.png" alt="Sample digest email" width="460">
+<a href="docs/sample-digest.md"><img src="docs/sample-digest-email-top.png" alt="Top of a sample digest email: 13 sites at risk this week, flood-zone sites first" width="460"></a>
 
 **3. Your rules, your thresholds.**
 It starts with sensible defaults, and you can change any of them, add your own, or switch them off:
