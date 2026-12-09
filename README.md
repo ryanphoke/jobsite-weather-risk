@@ -230,13 +230,13 @@ Full schemas are at `/docs` (OpenAPI). The shape of a `GET /api/risks` response,
 
 ### How the forecast pipeline works
 
-```
-address ──Census geocoder──▶ lat/lon
-lat/lon ──NWS /points──────▶ grid cell (e.g. OHX/52,64) + time zone      cached indefinitely
-grid cell ──NWS /gridpoints▶ hourly layers: QPF, wind, gust, temp, ...   cached per cell, 60 min
-layers ──forecast.summarize▶ one summary per local calendar day
-summary ──risk.evaluate────▶ rule hits ▶ /api/risks, map, digest
-```
+| Step | Input → output | Done by | Cached |
+|---|---|---|---|
+| 1 | Street address → lat/lon | U.S. Census geocoder | Stored on the site |
+| 2 | Lat/lon → NWS grid cell (e.g. `OHX/52,64`) and time zone | NWS `/points` | Indefinitely |
+| 3 | Grid cell → hourly layers: rain, wind, gusts, temperature, … | NWS `/gridpoints` | Per cell, 60 minutes |
+| 4 | Hourly layers → one summary per local calendar day | `forecast.summarize` | — |
+| 5 | Daily summary → rule hits for `/api/risks`, the map, and the digest | `risk.evaluate_day` | — |
 
 - **Caching by grid point.** NWS serves forecasts per 2.5 km grid cell, so the cache key is the cell, not the site. Ten sites on one campus cost one download. Coordinate-to-cell lookups are cached permanently, since cells don't move.
 - **Raw grid data, not the text forecast.** The `/forecast` endpoint gives 12-hour periods with prose ("Rain likely, mainly after 2pm"). The `/gridpoints` data gives numbers: rain totals in mm, wind in km/h, temperature in °C. Those are what a threshold needs.
@@ -247,18 +247,13 @@ summary ──risk.evaluate────▶ rule hits ▶ /api/risks, map, digest
 
 The forecast API answers "what will happen at this point?" The GIS side answers the questions it can't: what already fell, what an outlined site covers, which warnings touch it, and what the floodplain looks like. It runs as four steps (`python -m app.gis.pipeline --steps ...`, `POST /api/gis/refresh`, or hourly in Docker):
 
-```
-NOAA S3 (no account)                         GDAL                                   result
-──────────────────────────────────────────── ─────────────────────────────────────── ──────────────────────────────
-MRMS MultiSensor QPE 1 h, GRIB2.gz  ──/vsis3/+/vsigzip/──▶ Translate (clip, nodata, ──▶ 24 h / 72 h rain per site
-  7000×3500 @ 0.01°, hourly                     EPSG:4326) ▶ BuildVRT ▶ sum           + "Saturated ground" rule
-NDFD GRIB2 (qpf, pop12, wspd, wgust,  ──/vsis3/──▶ LCC sphere grid; band valid times ▶ daily forecast per site
-  temp, apt), 2.5 km Lambert conformal          ▶ RasterizeLayer(ALL_TOUCHED) per site   (FORECAST_SOURCE=ndfd)
-Both                                   ──▶ COG ▶ Warp 3857 ▶ DEMProcessing color-relief ──▶ /tiles/{z}/{x}/{y}.png
-                                                ▶ gdal2tiles --xyz                        + GeoTIFF download
-FEMA NFHL ArcGIS REST                  ──OGR ESRIJSON──▶ MakeValid, intersect site      ──▶ flood zone per site
-NWS /alerts/active + /zones            ──PostGIS ST_Intersects (GiST)──────────────────▶ alerts per site
-```
+| Source (all free, no account) | Processing | Result |
+|---|---|---|
+| **MRMS** radar + gauge rainfall: hourly GRIB2.gz on NOAA's S3, 7000×3500 cells at 0.01° | `/vsis3/` + `/vsigzip/` → `gdal.Translate` (clip, NoData, EPSG:4326) → `BuildVRT` → sum | Rain in the past 24 h and 72 h per site; the *Saturated ground* rule |
+| **NDFD** forecast grids: GRIB2 (`qpf`, `pop12`, `wspd`, `wgust`, `temp`, `apt`), 2.5 km Lambert conformal | `/vsis3/` → band valid times → `RasterizeLayer(ALL_TOUCHED)` per site | Daily forecast per site (`FORECAST_SOURCE=ndfd`) |
+| MRMS and NDFD grids | COG → `Warp` to EPSG:3857 → `DEMProcessing` color-relief → `gdal2tiles --xyz` | Map layers at `/tiles/{z}/{x}/{y}.png`, plus GeoTIFF downloads |
+| **FEMA** National Flood Hazard Layer (ArcGIS REST) | OGR `ESRIJSON` driver → `MakeValid` → intersect with the site | Flood zone per site, and zone polygons for the map |
+| **NWS** `/alerts/active` and `/zones` | PostGIS `ST_Intersects` with a GiST index | Active alerts per site |
 
 - **MRMS observed rain.** Hourly multi-sensor (radar + gauge) estimates are read straight out of the gzip on S3 with `/vsigzip//vsis3/...`, clipped if `MRMS_BBOX` is set, and kept for 72 hours. Accumulations are a `BuildVRT(separate=True)` stack summed in NumPy, with no-coverage cells (−3) kept as NoData so a radar gap never reads as "dry". Files are stamped with the *end* of the hour, and Pass 2 lands about 2 hours late; both are handled.
 - **NDFD forecast grids.** The same NWS forecast as the API, as GRIB2 on a 2.5 km Lambert conformal grid on a 6,371,200 m sphere. Each band's `GRIB_VALID_TIME` is read and turned into an interval: accumulations end at their valid time, and instantaneous values last until the next band. GDAL reports temperatures in °C. Site lon/lat are placed on the grid's own spherical datum, the way NWS builds the grid, rather than letting PROJ guess a transformation to an unnamed datum. Outlined sites are rasterized onto the grid with `ALL_TOUCHED`, so the 32-mile road job reads all 22 cells it crosses. NDFD rain (QPF) only covers 3 days, so days 4–7 continue with the API's rain. [Cross-check against the API →](docs/ndfd-vs-api.md)
@@ -324,5 +319,7 @@ The GIS tests build real GRIB2 and GeoTIFF files on the actual NDFD and MRMS gri
 - Logins and per-user site lists, so the public demo can be writable
 
 ---
+
+Released under the [MIT License](LICENSE).
 
 *Forecast data: [National Weather Service](https://www.weather.gov/documentation/services-web-api) and [NDFD on AWS](https://registry.opendata.aws/noaa-ndfd/). Observed rain: [NOAA MRMS on AWS](https://registry.opendata.aws/noaa-mrms-pds/). Flood zones: [FEMA National Flood Hazard Layer](https://www.fema.gov/flood-maps/national-flood-hazard-layer). Geocoding: [U.S. Census Bureau](https://geocoding.geo.census.gov/). Map: [Leaflet](https://leafletjs.com/) and © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors.*
