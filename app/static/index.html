@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Job Site Weather Risk</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Job Site Weather Risk</h1>
+      <p id="subtitle">Loading the National Weather Service forecast…</p>
+    </div>
+    <div class="stats" id="stats"></div>
+  </header>
+
+  <nav class="day-tabs" id="day-tabs" aria-label="Choose a day"></nav>
+
+  <main>
+    <div id="map" role="region" aria-label="Map of job sites"></div>
+
+    <aside>
+      <section>
+        <h2 id="list-title">At-risk sites this week</h2>
+        <ul id="site-list" class="site-list"></ul>
+      </section>
+
+      <section class="legend">
+        <h2>Legend</h2>
+        <ul>
+          <li><span class="dot warning"></span>Warning: likely to stop or delay work</li>
+          <li><span class="dot watch"></span>Watch: plan around it</li>
+          <li><span class="dot none"></span>Clear</li>
+          <li><span class="dot unavailable"></span>No forecast available</li>
+        </ul>
+      </section>
+
+      <details>
+        <summary>Add a job site</summary>
+        <form id="add-site">
+          <label>Site name <input name="name" required maxlength="200" placeholder="Eastside Parking Deck"></label>
+          <label>Street address <input name="address" required placeholder="1600 Pennsylvania Ave NW, Washington, DC"></label>
+          <button type="submit">Add site</button>
+          <p class="form-status" id="form-status" role="status"></p>
+        </form>
+      </details>
+
+      <details>
+        <summary>Risk rules in use</summary>
+        <ul id="rules" class="rules"></ul>
+        <p class="hint">Change thresholds through the API at <a href="/docs#/rules">/docs</a>.</p>
+      </details>
+    </aside>
+  </main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
