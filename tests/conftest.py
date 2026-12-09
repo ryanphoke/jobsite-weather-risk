@@ -103,6 +103,9 @@ def points_payload(grid_id: str, x: int, y: int, tz: str = "America/Chicago") ->
             "gridY": y,
             "timeZone": tz,
             "forecastGridData": f"https://api.weather.gov/gridpoints/{grid_id}/{x},{y}",
+            # One forecast zone/county per grid cell keeps alert matching easy to reason about.
+            "forecastZone": f"https://api.weather.gov/zones/forecast/ZZZ{x % 1000:03d}",
+            "county": f"https://api.weather.gov/zones/county/ZZC{x % 1000:03d}",
         }
     }
 
@@ -115,6 +118,8 @@ class FakeServices:
         self.fail_gridpoints = False
         self.slack_messages: list[dict] = []
         self.user_agents: set[str] = set()
+        self.alerts: list[dict] = []  # GeoJSON features served by /alerts/active
+        self.fail_alerts = False
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = request.url
@@ -128,6 +133,17 @@ class FakeServices:
                     return httpx.Response(404, json={"title": "Data Unavailable For Requested Point"})
                 # Sites within 0.05 deg of each other share a grid cell.
                 return httpx.Response(200, json=points_payload("LOT", round(lat * 20), round(lon * 20)))
+            if path == "/alerts/active":
+                self.calls["alerts"] += 1
+                if self.fail_alerts:
+                    return httpx.Response(503, json={"title": "Service Unavailable"})
+                return httpx.Response(200, json={"type": "FeatureCollection", "features": self.alerts})
+            if path.startswith("/zones/"):
+                self.calls["zones"] += 1
+                code = path.rsplit("/", 1)[1]
+                # A 1x1 degree square "zone" around Chicago for any code.
+                square = [[-88.2, 41.4], [-87.2, 41.4], [-87.2, 42.4], [-88.2, 42.4], [-88.2, 41.4]]
+                return httpx.Response(200, json={"id": code, "geometry": {"type": "Polygon", "coordinates": [square]}})
             if path.startswith("/gridpoints/"):
                 self.calls["gridpoints"] += 1
                 if self.fail_gridpoints:
@@ -178,6 +194,7 @@ def http(fake: FakeServices) -> httpx.Client:
 def settings(tmp_path) -> Settings:
     return Settings(
         database_url=f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
+        data_dir=str(tmp_path / "data"),
         nws_user_agent="JobSiteRiskTests/1.0 (tests@example.com)",
         nws_retry_delay=0,
         company_name="Test Builders",

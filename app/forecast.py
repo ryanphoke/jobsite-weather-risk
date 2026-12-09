@@ -24,6 +24,9 @@ LAYER_SPEC = {
     "windSpeed": ("wind_mph", "speed", "max"),
     "windGust": ("gust_mph", "speed", "max"),
     "temperature": ("temp", "temp", "minmax"),
+    # Only present for site footprints sampled from NDFD: the coldest pixel each
+    # hour, while "temperature" then carries the warmest pixel.
+    "temperatureLow": ("temp_min_f", "temp", "min"),
     "heatIndex": ("heat_index_f", "temp", "max"),
 }
 
@@ -80,6 +83,9 @@ class DaySummary:
     temp_max_f: float | None = None
     temp_min_f: float | None = None
     heat_index_f: float | None = None
+    # Radar-observed rain ending now; only set on the first (current) day.
+    observed_rain_24h_in: float | None = None
+    observed_rain_72h_in: float | None = None
 
     def metric(self, name: str) -> float | None:
         return getattr(self, name, None)
@@ -97,6 +103,8 @@ class DaySummary:
             "temp_max_f": r(self.temp_max_f, 0),
             "temp_min_f": r(self.temp_min_f, 0),
             "heat_index_f": r(self.heat_index_f, 0),
+            "observed_rain_24h_in": r(self.observed_rain_24h_in, 2),
+            "observed_rain_72h_in": r(self.observed_rain_72h_in, 2),
         }
 
 
@@ -117,10 +125,13 @@ def summarize(
         first_day + timedelta(days=i): {} for i in range(days)
     }
 
+    has_low_layer = isinstance(layers.get("temperatureLow"), dict)
     for layer_name, (field_name, kind, how) in LAYER_SPEC.items():
         layer = layers.get(layer_name)
         if not isinstance(layer, dict):
             continue
+        if layer_name == "temperature" and has_low_layer:
+            field_name, how = "temp_max_f", "max"
         uom = layer.get("uom")
         for entry in layer.get("values") or []:
             raw = entry.get("value")
@@ -141,6 +152,8 @@ def summarize(
                     bucket[field_name] = bucket.get(field_name, 0.0) + value / hours
                 elif how == "max":
                     bucket[field_name] = max(bucket.get(field_name, value), value)
+                elif how == "min":
+                    bucket[field_name] = min(bucket.get(field_name, value), value)
                 else:  # minmax (temperature)
                     bucket["temp_max_f"] = max(bucket.get("temp_max_f", value), value)
                     bucket["temp_min_f"] = min(bucket.get("temp_min_f", value), value)

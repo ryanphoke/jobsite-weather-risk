@@ -46,3 +46,34 @@ def test_worst_level():
     assert worst_level([]) == "none"
     assert worst_level(["none", "watch"]) == "watch"
     assert worst_level(["watch", "warning", "none"]) == "warning"
+
+
+def test_extend_rain_continues_ndfd_with_api_rain_after_day_3():
+    from datetime import datetime, timezone
+
+    from app.nws import SiteForecast
+    from app.risk import extend_rain
+
+    t0 = datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
+    ndfd = SiteForecast("ndfd", "UTC", {
+        "quantitativePrecipitation": {"uom": "wmoUnit:mm", "values": [
+            {"validTime": "2026-12-09T12:00:00+00:00/PT6H", "value": 2.0},
+            {"validTime": "2026-12-09T18:00:00+00:00/PT6H", "value": 4.0},
+        ]},
+        "windGust": {"uom": "wmoUnit:km_h-1", "values": []},
+    }, t0, False, source="ndfd")
+    api = SiteForecast("API/1,1", "UTC", {
+        "quantitativePrecipitation": {"uom": "wmoUnit:mm", "values": [
+            {"validTime": "2026-12-09T12:00:00+00:00/PT6H", "value": 9.0},   # covered by NDFD: dropped
+            {"validTime": "2026-12-09T21:00:00+00:00/PT6H", "value": 6.0},   # straddles: half kept
+            {"validTime": "2026-12-10T03:00:00+00:00/PT6H", "value": 1.0},   # after: kept
+        ]},
+    }, t0, False)
+
+    merged = extend_rain(ndfd, api)
+    values = merged.layers["quantitativePrecipitation"]["values"]
+    assert merged.source == "ndfd+api"
+    assert values[2] == {"validTime": "2026-12-10T00:00:00+00:00/PT3H", "value": 3.0}
+    assert values[3]["value"] == 1.0 and len(values) == 4
+    assert "windGust" in merged.layers
+    assert extend_rain(ndfd, SiteForecast("x", "UTC", {}, t0, False)) is ndfd

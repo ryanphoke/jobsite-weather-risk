@@ -55,6 +55,12 @@ class SiteForecast:
     layers: dict
     fetched_at: datetime
     stale: bool
+    source: str = "nws-api"  # or "ndfd"
+
+
+def _zone_code(url: str | None) -> str | None:
+    # ".../zones/forecast/ILZ104" -> "ILZ104"
+    return url.rstrip("/").rsplit("/", 1)[-1] if url else None
 
 
 def point_key(lat: float, lon: float) -> str:
@@ -127,6 +133,8 @@ class NWSClient:
                 grid_y=int(props["gridY"]),
                 time_zone=props.get("timeZone") or "UTC",
                 forecast_grid_data_url=props["forecastGridData"],
+                forecast_zone=_zone_code(props.get("forecastZone")),
+                county_zone=_zone_code(props.get("county")),
                 fetched_at=utcnow(),
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -151,16 +159,16 @@ class NWSClient:
 
     # -- Public API ---------------------------------------------------------
 
-    def forecasts_for_sites(self, sites: Iterable[Site]) -> dict[int, SiteForecast | Exception]:
+    def resolve_points(self, sites: Iterable[Site]) -> dict[int, GridPoint | Exception]:
+        """Site -> NWS grid cell, time zone, and alert zones (cached indefinitely)."""
         sites = list(sites)
         keys = {site.id: point_key(site.latitude, site.longitude) for site in sites}
-
-        # Step 1: resolve each distinct coordinate to a grid cell.
         grids: dict[str, GridPoint | Exception] = {}
         missing: dict[str, str] = {}
         for key in set(keys.values()):
             cached = self.session.get(GridPoint, key)
-            if cached is not None:
+            # Rows cached before zone codes were stored are refreshed once.
+            if cached is not None and cached.forecast_zone is not None:
                 grids[key] = cached
             else:
                 missing[key] = f"{BASE_URL}/points/{key}"
@@ -172,6 +180,17 @@ class NWSClient:
                     grids[key] = self._store_point(key, result)
                 except NWSError as exc:
                     grids[key] = exc
+        if missing:
+            self.session.commit()
+        return {site.id: grids[keys[site.id]] for site in sites}
+
+    def forecasts_for_sites(self, sites: Iterable[Site]) -> dict[int, SiteForecast | Exception]:
+        sites = list(sites)
+
+        # Step 1: resolve each distinct coordinate to a grid cell.
+        by_site = self.resolve_points(sites)
+        keys = {site.id: point_key(site.latitude, site.longitude) for site in sites}
+        grids = {keys[sid]: grid for sid, grid in by_site.items()}
 
         # Step 2: one forecast per distinct grid cell, from cache when fresh.
         cells = {g.grid_key: g for g in grids.values() if isinstance(g, GridPoint)}

@@ -1,24 +1,31 @@
 services:
   db:
-    image: postgres:16-alpine
+    image: postgis/postgis:16-3.5
     environment:
       POSTGRES_USER: risk
       POSTGRES_PASSWORD: risk
       POSTGRES_DB: risk
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./docker/initdb/20-create-test-db.sql:/docker-entrypoint-initdb.d/20-create-test-db.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U risk"]
       interval: 5s
       retries: 10
 
   api:
-    build: .
+    build:
+      context: .
+      target: runtime
     env_file:
       - path: .env
         required: false
     environment:
       DATABASE_URL: postgresql+psycopg://risk:risk@db:5432/risk
+      FORECAST_SOURCE: ${FORECAST_SOURCE:-ndfd}
+      GIS_REFRESH_MINUTES: ${GIS_REFRESH_MINUTES:-60}
+    volumes:
+      - gisdata:/data
     ports:
       - "${PORT:-8000}:8000"
     depends_on:
@@ -26,5 +33,18 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # docker compose run --rm test
+  test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    environment:
+      POSTGIS_TEST_URL: postgresql+psycopg://risk:risk@db:5432/risk_test
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   pgdata:
+  gisdata:

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import operator as op
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.db import utcnow
 from app.forecast import DaySummary, summarize
-from app.models import RiskRule, Site
-from app.nws import NWSClient
+from app.models import ForecastCache, GridPoint, RiskRule, Site, SiteRainfall
+from app.nws import NWSClient, SiteForecast
+
+log = logging.getLogger(__name__)
 
 # metric key -> (plain-English label, unit, decimals when displayed)
 METRICS: dict[str, tuple[str, str, int]] = {
@@ -23,7 +27,11 @@ METRICS: dict[str, tuple[str, str, int]] = {
     "heat_index_f": ("Heat index", "°F", 0),
     "temp_max_f": ("High temperature", "°F", 0),
     "temp_min_f": ("Low temperature", "°F", 0),
+    # Radar-observed rain over the site (MRMS); checked on the current day only.
+    "observed_rain_24h_in": ("Rain in past 24 h", "in", 2),
+    "observed_rain_72h_in": ("Rain in past 72 h", "in", 2),
 }
+PRECIP_METRICS = {"precip_in", "observed_rain_24h_in", "observed_rain_72h_in"}
 
 OPERATORS = {">": op.gt, ">=": op.ge, "<": op.lt, "<=": op.le}
 
@@ -81,13 +89,39 @@ DEFAULT_RULES = [
     },
 ]
 
+# Rules added in later versions. Existing installs get them once (tracked in
+# app_meta), so a rule the user deleted doesn't come back on restart.
+RULES_BY_VERSION = {
+    2: [
+        {
+            "name": "Saturated ground",
+            "metric": "observed_rain_72h_in",
+            "operator": ">",
+            "threshold": 1.5,
+            "severity": "watch",
+            "description": "Over 1.5 inches fell in the past 3 days (radar): earthwork and heavy equipment "
+            "may bog down even if today is dry.",
+        }
+    ]
+}
+RULES_VERSION = max(RULES_BY_VERSION)
+
 
 def seed_default_rules(session: Session) -> int:
-    if session.scalar(select(RiskRule.id).limit(1)) is not None:
-        return 0
-    session.add_all(RiskRule(**rule) for rule in DEFAULT_RULES)
+    from app.models import AppMeta
+
+    meta = session.get(AppMeta, "rules_version")
+    has_rules = session.scalar(select(RiskRule.id).limit(1)) is not None
+    to_add: list[dict] = []
+    if not has_rules and meta is None:
+        to_add = DEFAULT_RULES + [r for v in sorted(RULES_BY_VERSION) for r in RULES_BY_VERSION[v]]
+    else:
+        current = meta.value.get("version", 1) if meta else 1
+        to_add = [r for v in sorted(RULES_BY_VERSION) if v > current for r in RULES_BY_VERSION[v]]
+    session.add_all(RiskRule(**rule) for rule in to_add)
+    session.merge(AppMeta(key="rules_version", value={"version": RULES_VERSION}))
     session.commit()
-    return len(DEFAULT_RULES)
+    return len(to_add)
 
 
 def format_value(metric: str, value: float) -> str:
@@ -105,14 +139,16 @@ class RuleHit:
     operator: str
     threshold: float
     severity: str
+    note: str | None = None
 
     @property
     def message(self) -> str:
         label = METRICS[self.metric][0]
-        return (
+        text = (
             f"{label} {format_value(self.metric, self.value)} "
             f"(limit {self.operator} {format_value(self.metric, self.threshold)})"
         )
+        return f"{text}; {self.note}" if self.note else text
 
     def to_dict(self) -> dict:
         _, _, decimals = METRICS[self.metric]
@@ -166,6 +202,14 @@ def rule_to_dict(rule: RiskRule) -> dict:
 
 
 def site_to_dict(site: Site) -> dict:
+    flood = None
+    if site.flood_checked_at:
+        flood = {
+            "zone": site.flood_zone,
+            "subtype": site.flood_zone_subtype,
+            "sfha": bool(site.flood_sfha),
+            "checked_at": site.flood_checked_at.isoformat() + "Z",
+        }
     return {
         "id": site.id,
         "name": site.name,
@@ -173,7 +217,96 @@ def site_to_dict(site: Site) -> dict:
         "latitude": site.latitude,
         "longitude": site.longitude,
         "notes": site.notes,
+        "footprint": site.footprint,
+        "flood": flood,
     }
+
+
+def _observed_rain(session: Session, site_ids: list[int]) -> dict[int, dict]:
+    """Latest MRMS zonal statistics per site, if computed within the last 6 hours."""
+    if not site_ids:
+        return {}
+    fresh_after = utcnow() - timedelta(hours=6)
+    rows = session.scalars(
+        select(SiteRainfall).where(SiteRainfall.site_id.in_(site_ids), SiteRainfall.computed_at >= fresh_after)
+    )
+    out: dict[int, dict] = {}
+    for row in rows:
+        entry = out.setdefault(row.site_id, {"source": "NOAA MRMS multi-sensor QPE", "period_end": row.period_end.isoformat() + "Z"})
+        entry[f"{row.window_hours}h"] = {
+            "max_in": None if row.max_mm is None else round(row.max_mm / 25.4, 2),
+            "mean_in": None if row.mean_mm is None else round(row.mean_mm / 25.4, 2),
+            "cells": row.pixels,
+            "hours_used": row.hours_used,
+        }
+    return out
+
+
+def _ndfd_forecasts(session: Session, nws: NWSClient, sites: list[Site]) -> dict[int, SiteForecast]:
+    """Forecasts sampled from NDFD rasters by the GIS pipeline, if fresh enough."""
+    max_age = timedelta(hours=nws.settings.ndfd_max_age_hours)
+    rows = {}
+    for site in sites:
+        row = session.get(ForecastCache, f"ndfd/site/{site.id}")
+        if row is not None and utcnow() - row.fetched_at < max_age:
+            rows[site.id] = row
+    if not rows:
+        return {}
+    points = nws.resolve_points([s for s in sites if s.id in rows])  # time zone (cached)
+    out = {}
+    for site_id, row in rows.items():
+        point = points.get(site_id)
+        if isinstance(point, GridPoint):
+            out[site_id] = SiteForecast(
+                grid_key=row.grid_key, time_zone=point.time_zone, layers=row.layers,
+                fetched_at=row.fetched_at, stale=False, source="ndfd",
+            )
+    return out
+
+
+RAIN_LAYER = "quantitativePrecipitation"
+
+
+def extend_rain(ndfd: SiteForecast, api: SiteForecast) -> SiteForecast:
+    """NDFD rain totals (QPF) stop after day 3; continue them with the API's rain for days 4-7.
+
+    API intervals that straddle the end of NDFD coverage are trimmed, with the amount
+    scaled to the part that remains, so no hour is counted twice.
+    """
+    from app.forecast import parse_valid_time
+
+    ours = (ndfd.layers.get(RAIN_LAYER) or {}).get("values") or []
+    theirs = api.layers.get(RAIN_LAYER) or {}
+    if not theirs.get("values"):
+        return ndfd
+    covered_until = None
+    for item in ours:
+        start, length = parse_valid_time(item["validTime"])
+        covered_until = max(covered_until or start + length, start + length)
+    extra = []
+    for item in theirs["values"]:
+        if item.get("value") is None:
+            continue
+        start, length = parse_valid_time(item["validTime"])
+        end = start + length
+        if covered_until is not None and end <= covered_until:
+            continue
+        if covered_until is not None and start < covered_until:
+            kept = end - covered_until
+            hours = int(kept.total_seconds() // 3600)
+            if hours < 1:
+                continue
+            value = item["value"] * (kept / length)
+            start = covered_until
+        else:
+            hours = int(length.total_seconds() // 3600)
+            value = item["value"]
+        extra.append({"validTime": f"{start.isoformat()}/PT{hours}H", "value": value})
+    if not extra:
+        return ndfd
+    layer = {"uom": theirs.get("uom") or (ndfd.layers.get(RAIN_LAYER) or {}).get("uom"),
+             "values": list(ours) + extra}
+    return replace(ndfd, layers={**ndfd.layers, RAIN_LAYER: layer}, source="ndfd+api")
 
 
 def build_risk_report(
@@ -183,12 +316,38 @@ def build_risk_report(
     now: datetime | None = None,
     sites: list[Site] | None = None,
 ) -> dict:
-    """Evaluate every active site against every enabled rule for the coming days."""
+    """Evaluate every active site against every enabled rule and active NWS alert for the coming days."""
+    from app.gis.alerts import alert_hits_for_day, alerts_for_sites, refresh_alerts
+
+    settings = nws.settings
     now = now or datetime.now(timezone.utc)
     if sites is None:
         sites = list(session.scalars(select(Site).where(Site.active).order_by(Site.name)))
     rules = list(session.scalars(select(RiskRule).where(RiskRule.enabled).order_by(RiskRule.id)))
-    forecasts = nws.forecasts_for_sites(sites) if sites else {}
+
+    forecasts: dict[int, SiteForecast | Exception] = {}
+    if sites and settings.forecast_source == "ndfd":
+        forecasts.update(_ndfd_forecasts(session, nws, sites))
+    from_ndfd = set(forecasts)
+    # Sites without a fresh NDFD sample use the API outright; NDFD sites still need the
+    # API's rain for days 4-7 (cached per grid cell, so this is usually free).
+    api = nws.forecasts_for_sites(sites) if sites else {}
+    for site in sites:
+        fc = api.get(site.id)
+        if site.id not in from_ndfd:
+            forecasts[site.id] = fc
+        elif isinstance(fc, SiteForecast):
+            forecasts[site.id] = extend_rain(forecasts[site.id], fc)
+
+    site_alerts: dict[int, list] = {}
+    if sites and settings.alerts_enabled:
+        try:
+            refresh_alerts(session, nws.http, settings)
+        except Exception as exc:  # keep reporting with the alerts we already have
+            log.warning("Could not refresh NWS alerts: %s", exc)
+            session.rollback()
+        site_alerts = alerts_for_sites(session, sites, nws.resolve_points(sites))
+    rain = _observed_rain(session, [s.id for s in sites])
 
     site_reports = []
     for site in sites:
@@ -196,7 +355,15 @@ def build_risk_report(
             "level": "none",
             "error": None,
             "stale": False,
+            "forecast_source": None,
             "forecast_fetched_at": None,
+            "observed_rain": rain.get(site.id),
+            "alerts": [
+                {"id": a.id, "event": a.event, "severity": a.severity, "headline": a.headline,
+                 "onset": a.onset.isoformat() + "Z" if a.onset else None,
+                 "ends": a.ends.isoformat() + "Z" if a.ends else None}
+                for a in site_alerts.get(site.id, [])
+            ],
             "days": [],
         }
         forecast = forecasts.get(site.id)
@@ -207,14 +374,30 @@ def build_risk_report(
             continue
 
         entry["stale"] = forecast.stale
+        entry["forecast_source"] = forecast.source
         entry["forecast_fetched_at"] = forecast.fetched_at.isoformat() + "Z"
-        for day in summarize(forecast.layers, forecast.time_zone, days, now):
+        flood_note = None
+        if site.flood_sfha and site.flood_zone:
+            where = "part of the site is" if site.footprint else "site is"
+            flood_note = f"{where} in FEMA flood zone {site.flood_zone}"
+        for index, day in enumerate(summarize(forecast.layers, forecast.time_zone, days, now)):
+            if index == 0 and entry["observed_rain"]:
+                day.observed_rain_24h_in = (entry["observed_rain"].get("24h") or {}).get("max_in")
+                day.observed_rain_72h_in = (entry["observed_rain"].get("72h") or {}).get("max_in")
             hits = evaluate_day(day, rules)
+            if flood_note:
+                for hit in hits:
+                    if hit.metric in PRECIP_METRICS and hit.severity == "watch":
+                        hit.severity, hit.note = "warning", flood_note
+            hit_dicts = [h.to_dict() for h in hits] + alert_hits_for_day(
+                site_alerts.get(site.id, []), day.date, forecast.time_zone
+            )
+            hit_dicts.sort(key=lambda h: -LEVEL_RANK.get(h["severity"], 0))
             entry["days"].append(
                 {
                     "date": day.date.isoformat(),
-                    "level": worst_level(h.severity for h in hits),
-                    "hits": [h.to_dict() for h in hits],
+                    "level": worst_level(h["severity"] for h in hit_dicts),
+                    "hits": hit_dicts,
                     "forecast": day.to_dict(),
                 }
             )
@@ -239,6 +422,7 @@ def build_risk_report(
         "generated_at": now.isoformat(),
         "days_ahead": days,
         "dates": dates,
+        "forecast_source": settings.forecast_source,
         "summary": {
             "sites_total": len(site_reports),
             "sites_at_risk": counts["watch"] + counts["warning"],
@@ -246,6 +430,7 @@ def build_risk_report(
             "watch": counts["watch"],
             "clear": counts["none"],
             "unavailable": counts["unavailable"],
+            "alerts": len({a["id"] for s in site_reports for a in s["alerts"]}),
         },
         "rules": [rule_to_dict(r) for r in rules],
         "sites": site_reports,

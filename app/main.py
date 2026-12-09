@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Iterator
@@ -11,15 +12,18 @@ import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app import __version__
 from app.config import Settings, get_settings
-from app.db import init_db, make_engine
+from app.db import has_postgis, init_db, make_engine
 from app.digest import DigestScheduler, build_digest, run_digest
 from app.geocode import AddressNotFound, GeocodeError, geocode_address
-from app.models import RiskRule, Site
+from app.gis import GDAL_VERSION, HAS_GDAL, GISUnavailable, configure_gdal, geo
+from app.gis.overlays import OVERLAYS, list_overlays, overlay_dir, tiles_dir
+from app.gis.pipeline import STEPS, GisScheduler, run_refresh
+from app.models import AppMeta, ForecastCache, RiskRule, Site, SiteRainfall
 from app.nws import NWSClient
 from app.risk import METRICS, build_risk_report, rule_to_dict, seed_default_rules
 from app.schemas import (
@@ -101,10 +105,15 @@ def list_sites(include_inactive: bool = False, db: Session = Depends(get_db)):
 @sites.post("", response_model=SiteOut, status_code=201)
 def create_site(body: SiteCreate, db: Session = Depends(get_db), http: httpx.Client = Depends(get_http)):
     address, lat, lon = body.address, body.latitude, body.longitude
-    if lat is None:
+    if lat is None and address:
         match = _geocode(address, http)
         address, lat, lon = match.matched_address, match.latitude, match.longitude
-    site = Site(name=body.name, address=address, latitude=lat, longitude=lon, notes=body.notes)
+    elif lat is None:
+        # Outline only: pin the site at a point guaranteed to be on it.
+        lat, lon = geo.representative_point(body.footprint)
+    site = Site(
+        name=body.name, address=address, latitude=lat, longitude=lon, notes=body.notes, footprint=body.footprint
+    )
     db.add(site)
     db.commit()
     return site
@@ -124,9 +133,15 @@ def update_site(
     if "address" in changes and body.address and body.latitude is None:
         match = _geocode(body.address, http)
         changes.update(address=match.matched_address, latitude=match.latitude, longitude=match.longitude)
+    moved = any(k in changes for k in ("latitude", "longitude", "footprint"))
     for key, value in changes.items():
-        if value is not None or key in {"notes", "address"}:
+        if value is not None or key in {"notes", "address", "footprint"}:
             setattr(site, key, value)
+    if moved:
+        # Location-derived results are now wrong: recompute on the next refresh.
+        site.flood_checked_at = None
+        db.execute(delete(SiteRainfall).where(SiteRainfall.site_id == site.id))
+        db.execute(delete(ForecastCache).where(ForecastCache.grid_key == f"ndfd/site/{site.id}"))
     db.commit()
     return site
 
@@ -134,8 +149,30 @@ def update_site(
 @sites.delete("/{site_id}", status_code=204)
 def delete_site(site_id: int, db: Session = Depends(get_db)):
     db.delete(_get_site(db, site_id))
+    db.execute(delete(SiteRainfall).where(SiteRainfall.site_id == site_id))
+    db.execute(delete(ForecastCache).where(ForecastCache.grid_key == f"ndfd/site/{site_id}"))
     db.commit()
     return Response(status_code=204)
+
+
+@sites.post("/{site_id}/flood-zone", tags=["gis"])
+def check_flood_zone(site_id: int, db: Session = Depends(get_db), settings: Settings = Depends(get_app_settings)):
+    """Look up the site's FEMA flood zone now (NFHL via OGR)."""
+    from app.db import utcnow
+    from app.gis.flood import lookup_flood_zone
+
+    site = _get_site(db, site_id)
+    _need_gdal()
+    configure_gdal(settings)
+    try:
+        result = lookup_flood_zone(site, settings)
+    except Exception as exc:
+        raise HTTPException(502, f"FEMA flood map service failed: {exc}") from exc
+    site.flood_zone, site.flood_zone_subtype = result.zone, result.subtype
+    site.flood_sfha, site.flood_geojson = result.sfha, result.geojson
+    site.flood_checked_at = utcnow()
+    db.commit()
+    return {"zone": result.zone, "subtype": result.subtype, "sfha": result.sfha, "polygons": result.geojson}
 
 
 @sites.get("/{site_id}/forecast")
@@ -227,6 +264,99 @@ def send_digest_now(request: Request, days: int = DaysParam, settings: Settings 
     return DigestOut(**digest.__dict__)
 
 
+# -- GIS: alerts, overlays, exports, refresh ---------------------------------------
+
+gis = APIRouter(prefix="/api", tags=["gis"])
+
+
+def _need_gdal() -> None:
+    if not HAS_GDAL:
+        raise HTTPException(503, "This feature needs GDAL. Run the app with Docker (see README).")
+
+
+@gis.get("/alerts")
+def active_alerts(
+    db: Session = Depends(get_db), nws: NWSClient = Depends(get_nws), settings: Settings = Depends(get_app_settings)
+):
+    """GeoJSON of active NWS alerts affecting your sites (zone-based alerts drawn from zone outlines)."""
+    from app.gis.alerts import alerts_for_sites, alerts_geojson, refresh_alerts
+
+    site_list = list(db.scalars(select(Site).where(Site.active)))
+    if not settings.alerts_enabled or not site_list:
+        return {"type": "FeatureCollection", "features": []}
+    try:
+        refresh_alerts(db, nws.http, settings)
+    except Exception as exc:
+        log.warning("Could not refresh NWS alerts: %s", exc)
+        db.rollback()
+    matched = alerts_for_sites(db, site_list, nws.resolve_points(site_list))
+    return alerts_geojson(db, nws.http, settings, matched, {s.id: s.name for s in site_list})
+
+
+@gis.get("/flood-zones")
+def flood_zones(db: Session = Depends(get_db)):
+    """GeoJSON of FEMA flood zone polygons around each active site (from the last flood check)."""
+    features = []
+    for site in db.scalars(select(Site).where(Site.active, Site.flood_geojson.is_not(None))):
+        for feature in (site.flood_geojson or {}).get("features", []):
+            features.append({**feature, "properties": {**feature["properties"], "site_id": site.id, "site": site.name}})
+    return {"type": "FeatureCollection", "features": features}
+
+
+@gis.get("/overlays")
+def overlays(settings: Settings = Depends(get_app_settings)):
+    """Weather raster overlays available as map tiles (built by the GIS refresh)."""
+    return list_overlays(settings)
+
+
+@gis.get("/overlays/{name}.tif")
+def overlay_geotiff(name: str, settings: Settings = Depends(get_app_settings)):
+    """The overlay's data as a Cloud-Optimized GeoTIFF (real values: inches or mph)."""
+    path = overlay_dir(settings) / f"{name}.tif"
+    if name not in OVERLAYS or not path.exists():
+        raise HTTPException(404, "Overlay not built yet. Run the GIS refresh.")
+    return FileResponse(path, media_type="image/tiff; application=geotiff; profile=cloud-optimized", filename=f"{name}.tif")
+
+
+@gis.get("/export/sites.{fmt}")
+def export_sites(fmt: str, days: int = DaysParam, db: Session = Depends(get_db), nws: NWSClient = Depends(get_nws)):
+    """This week's risk report as GIS data: geojson, gpkg (GeoPackage), kml, or shp (zipped Shapefile)."""
+    from app.gis.export import FORMATS, export_report
+
+    if fmt not in FORMATS:
+        raise HTTPException(404, f"Unknown format. Use one of: {', '.join(FORMATS)}")
+    _need_gdal()
+    content, media_type, filename = export_report(build_risk_report(db, nws, days), fmt)
+    return Response(content, media_type=media_type, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@gis.get("/gis/status")
+def gis_status(db: Session = Depends(get_db), settings: Settings = Depends(get_app_settings)):
+    meta = db.get(AppMeta, "gis_status")
+    return {
+        "gdal_version": GDAL_VERSION,
+        "postgis": has_postgis(db),
+        "forecast_source": settings.forecast_source,
+        "refresh_every_minutes": settings.gis_refresh_minutes or None,
+        "overlays": [o["name"] for o in list_overlays(settings)],
+        **(meta.value if meta else {}),
+    }
+
+
+@gis.post("/gis/refresh", status_code=202)
+def gis_refresh(request: Request, steps: str = Query(",".join(STEPS), description=f"Comma-separated: {', '.join(STEPS)}")):
+    """Start a GIS refresh in the background (NDFD + MRMS take a minute or two). Check /api/gis/status."""
+    chosen = tuple(s.strip() for s in steps.split(",") if s.strip())
+    unknown = set(chosen) - set(STEPS)
+    if unknown:
+        raise HTTPException(422, f"Unknown steps: {', '.join(sorted(unknown))}")
+    state = request.app.state
+    threading.Thread(
+        target=run_refresh, args=(state.session_factory, state.http, state.settings, chosen), daemon=True
+    ).start()
+    return {"started": chosen, "status": "/api/gis/status"}
+
+
 # -- App factory -------------------------------------------------------------------
 
 def create_app(settings: Settings | None = None, http: httpx.Client | None = None) -> FastAPI:
@@ -242,12 +372,16 @@ def create_app(settings: Settings | None = None, http: httpx.Client | None = Non
         app.state.settings = settings
         app.state.session_factory = session_factory
         app.state.http = client
-        scheduler = None
+        configure_gdal(settings)
+        schedulers = []
         if settings.digest_send_time:
-            scheduler = DigestScheduler(session_factory, client, settings)
+            schedulers.append(DigestScheduler(session_factory, client, settings))
+        if settings.gis_refresh_minutes > 0:
+            schedulers.append(GisScheduler(session_factory, client, settings))
+        for scheduler in schedulers:
             scheduler.start()
         yield
-        if scheduler:
+        for scheduler in schedulers:
             scheduler.stop()
         if http is None:
             client.close()
@@ -263,7 +397,11 @@ def create_app(settings: Settings | None = None, http: httpx.Client | None = Non
     app.include_router(sites)
     app.include_router(rules)
     app.include_router(api)
+    app.include_router(gis)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    tiles = tiles_dir(settings)
+    tiles.mkdir(parents=True, exist_ok=True)
+    app.mount("/tiles", StaticFiles(directory=tiles), name="tiles")
 
     @app.get("/", include_in_schema=False)
     def index():

@@ -52,7 +52,7 @@ def test_risk_report_by_day(client):
     report = client.get("/api/risks").json()
 
     assert report["summary"] == {
-        "sites_total": 2, "sites_at_risk": 1, "warning": 1, "watch": 0, "clear": 1, "unavailable": 0,
+        "sites_total": 2, "sites_at_risk": 1, "warning": 1, "watch": 0, "clear": 1, "unavailable": 0, "alerts": 0,
     }
     sites = {s["id"]: s for s in report["sites"]}
     assert sites[miami["id"]]["level"] == "none"
@@ -73,11 +73,12 @@ def test_forecast_cached_per_grid_point(client, fake):
     add(client, CHICAGO)
     add(client, {**CHICAGO, "name": "Next door", "latitude": 41.8870})  # same grid cell
     client.get("/api/risks")
-    assert fake.calls == {"points": 2, "gridpoints": 1}  # two sites, one grid download
+    assert fake.calls == {"points": 2, "gridpoints": 1, "alerts": 1}  # two sites, one grid download
 
     client.get("/api/risks")
     client.get("/api/sites/1/forecast")
-    assert fake.calls == {"points": 2, "gridpoints": 1}  # everything served from cache
+    # Forecast and alerts both served from cache (alerts refresh every 10 minutes).
+    assert fake.calls == {"points": 2, "gridpoints": 1, "alerts": 1}
     assert fake.user_agents == {"JobSiteRiskTests/1.0 (tests@example.com)"}
 
 

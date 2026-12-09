@@ -44,6 +44,33 @@ class Settings:
     digest_timezone: str = "America/Chicago"
     digest_days: int = 7
 
+    # --- GIS (rasters, alerts, flood zones). Raster features need GDAL; see README.
+    data_dir: str = "./data"
+    # "api": per-grid-cell JSON from api.weather.gov. "ndfd": sample the NDFD GRIB2
+    # rasters with GDAL (falls back to the API for sites not yet sampled).
+    forecast_source: str = "api"
+    ndfd_root: str = "/vsis3/noaa-ndfd-pds/opnl/AR.conus"
+    ndfd_max_age_hours: float = 6
+    mrms_root: str = "/vsis3/noaa-mrms-pds/CONUS"
+    mrms_product: str = "MultiSensor_QPE_01H_Pass2_00.00"
+    mrms_bbox: str | None = None  # "minlon,minlat,maxlon,maxlat" to clip; default full CONUS
+    site_buffer_m: float = 500
+    gis_refresh_minutes: int = 0  # 0 = only on demand (POST /api/gis/refresh or CLI)
+    tile_zooms: str = "3-8"
+    alerts_enabled: bool = True
+    alerts_ttl_minutes: int = 10
+    alert_events_ignored: list[str] = field(
+        default_factory=lambda: [
+            "Air Quality Alert",
+            "Rip Current Statement",
+            "Beach Hazards Statement",
+            "Small Craft Advisory",
+            "Hydrologic Outlook",
+        ]
+    )
+    flood_lookup: bool = True
+    fema_nfhl_url: str = "https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer/28/query"
+
     @classmethod
     def from_env(cls) -> "Settings":
         env = os.environ
@@ -64,6 +91,20 @@ class Settings:
             digest_send_time=env.get("DIGEST_SEND_TIME") or None,
             digest_timezone=env.get("DIGEST_TIMEZONE", cls.digest_timezone),
             digest_days=int(env.get("DIGEST_DAYS", cls.digest_days)),
+            data_dir=env.get("DATA_DIR", cls.data_dir),
+            forecast_source=env.get("FORECAST_SOURCE", cls.forecast_source).strip().lower(),
+            ndfd_root=env.get("NDFD_ROOT", cls.ndfd_root),
+            ndfd_max_age_hours=float(env.get("NDFD_MAX_AGE_HOURS", cls.ndfd_max_age_hours)),
+            mrms_root=env.get("MRMS_ROOT", cls.mrms_root),
+            mrms_product=env.get("MRMS_PRODUCT", cls.mrms_product),
+            mrms_bbox=env.get("MRMS_BBOX") or None,
+            site_buffer_m=float(env.get("SITE_BUFFER_M", cls.site_buffer_m)),
+            gis_refresh_minutes=int(env.get("GIS_REFRESH_MINUTES", cls.gis_refresh_minutes)),
+            tile_zooms=env.get("TILE_ZOOMS", cls.tile_zooms),
+            alerts_enabled=_bool(env.get("ALERTS_ENABLED"), True),
+            alerts_ttl_minutes=int(env.get("ALERTS_TTL_MINUTES", cls.alerts_ttl_minutes)),
+            **({"alert_events_ignored": _list(env["ALERT_EVENTS_IGNORED"])} if "ALERT_EVENTS_IGNORED" in env else {}),
+            flood_lookup=_bool(env.get("FLOOD_LOOKUP"), True),
         )
 
 

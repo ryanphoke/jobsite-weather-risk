@@ -2,6 +2,7 @@
 __pycache__
 *.db
 .env
-tests
+data
 docs
 .git
+.pytest_cache

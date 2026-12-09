@@ -1,7 +1,8 @@
 """Load a demo portfolio of job sites: `python -m app.seed`.
 
 The demo company has projects in a dozen U.S. metros so the map shows a mix of
-weather. Coordinates are included so seeding works without the geocoder.
+weather, plus a highway corridor and a subdivision stored as outlines.
+Coordinates are included so seeding works without the geocoder.
 """
 
 from __future__ import annotations
@@ -25,18 +26,46 @@ DEMO_SITES = [
     ("Music Row Studio Build", "Nashville, TN", 36.1490, -86.7920, "Landscaping and irrigation"),
     ("Wasatch Front Warehouse", "Salt Lake City, UT", 40.7608, -111.8910, "Concrete slab pour"),
     ("Beltline Park Pavilion", "Atlanta, GA", 33.7700, -84.3640, "Landscaping, open-air structure"),
+    ("Buffalo Bayou Trail Restoration", "Houston, TX", 29.7620, -95.3800, "Grading and plantings along the bayou"),
+]
+
+# Large and linear jobs, stored with an outline: the forecast is checked
+# against every grid cell they touch, and radar rain over their whole area.
+DEMO_FOOTPRINTS = [
+    (
+        "I-35 Corridor Resurfacing",
+        "I-35, Hillsboro to Waco, TX",
+        "Night paving, 35-mile corridor",
+        {"type": "LineString", "coordinates": [
+            [-97.1250, 32.0110], [-97.1180, 31.8330], [-97.1450, 31.6560], [-97.1360, 31.5490],
+        ]},
+    ),
+    (
+        "Prairie Ridge Subdivision",
+        "Castle Rock, CO",
+        "120 lots, site utilities and paving",
+        {"type": "Polygon", "coordinates": [[
+            [-104.8900, 39.3900], [-104.8500, 39.3900], [-104.8500, 39.4150],
+            [-104.8900, 39.4150], [-104.8900, 39.3900],
+        ]]},
+    ),
 ]
 
 
 def seed_demo_sites(session: Session) -> int:
     if session.scalar(select(Site.id).limit(1)) is not None:
         return 0
+    from app.gis.geo import representative_point
+
     session.add_all(
         Site(name=name, address=address, latitude=lat, longitude=lon, notes=notes)
         for name, address, lat, lon, notes in DEMO_SITES
     )
+    for name, address, notes, footprint in DEMO_FOOTPRINTS:
+        lat, lon = representative_point(footprint)
+        session.add(Site(name=name, address=address, latitude=lat, longitude=lon, notes=notes, footprint=footprint))
     session.commit()
-    return len(DEMO_SITES)
+    return len(DEMO_SITES) + len(DEMO_FOOTPRINTS)
 
 
 def main() -> None:
